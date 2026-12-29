@@ -223,15 +223,20 @@ class QueueStore:
         return files
 
     def pending(self) -> list[Path]:
-        """Servable, unreserved files, oldest first (enqueue order)."""
+        """Servable, unreserved files, oldest first (enqueue order).
+
+        Only UNserved reservations take a name out of the queue: a served
+        reservation's file lives in served/, and a new queue file may
+        legitimately reuse the same name (tomorrow's news.epub).
+        """
         with self.lock:
             self._gate_oversize()
-            taken = {e["file"] for e in self._state["reservations"].values()}
+            taken = {e["file"] for e in self._state["reservations"].values() if not e["served"]}
             return [p for p in self._queue_files() if p.name not in taken]
 
     def counts(self) -> dict:
         with self.lock:
-            taken = {e["file"] for e in self._state["reservations"].values()}
+            taken = {e["file"] for e in self._state["reservations"].values() if not e["served"]}
             queued = sum(1 for p in self._queue_files() if p.name not in taken)
             return {
                 "queued": queued,
@@ -313,7 +318,7 @@ class QueueStore:
                     status = "oversize"
                 else:
                     tmp.replace(target)
-                    status = "queued"
+                    status = "oversize" if destination == self.oversize_dir else "queued"
             except BaseException:
                 tmp.unlink(missing_ok=True)
                 raise
