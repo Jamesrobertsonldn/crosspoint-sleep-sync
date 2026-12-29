@@ -30,7 +30,7 @@ with a mechanism the firmware already has — the plugin **event system**:
 | Folder | What it is |
 |---|---|
 | `plugin/` | The reader-side plugin package: `device.json` (the whole plugin), `manifest.json`, a config example, and its own README with install steps. |
-| `server/` | `sleep_sync_queue.py` — the queue server and enqueue CLI. Python 3 stdlib only, no dependencies. |
+| `server/` | The queue server and enqueue CLI, written in Go (stdlib only, no dependencies): one static binary, ~8 MB resident. |
 | `bridge/` | The single enqueue bridge, written in Go: one static binary running three passes (news, new Calibre books, Readeck exports), with `--dry-run`. |
 | `deploy/mac-mini/` | Installer + launchd agent for running the server on a Mac mini. |
 | `docs/research.md` | How the event system actually works, verified against the firmware source and two shipping plugins. |
@@ -70,11 +70,11 @@ built around that:
 
 ## Install (summary)
 
-Server: `deploy/mac-mini/install.sh` on the Mac (or run
-`server/sleep_sync_queue.py serve --data-dir DIR --bind 0.0.0.0`
-anywhere with Python 3). Bridge: `cd bridge && go build` (or take a
-release binary), then schedule the one binary — see
-`docs/deployment.md`.
+Server and bridge are both Go: `cd server && go build` and
+`cd bridge && go build` (or take release binaries), install the
+server with `deploy/mac-mini/install.sh` on the Mac, then schedule
+the bridge — see `docs/deployment.md`. Nothing at runtime needs an
+interpreter.
 
 Reader: copy `plugin/` into the plugins folder on the SD card, create
 `/Books/Sync/` (the firmware cannot create folders), and write
@@ -87,19 +87,21 @@ Reader: copy `plugin/` into the plugins folder on the SD card, create
 python3 -m unittest discover -s tests
 ```
 
-Two suites, all headless. Python (`python3 -m unittest discover -s
-tests`): queue ordering, the 1 MB gate at the real boundary, token
-auth, empty-queue behaviour, event-id dedupe end to end, a
-`device.json` schema test whose allowed keys come from the firmware's
-own parser source, and a **device simulator** that replays the
-firmware's documented drain behaviour (templates, `.part` swap,
-outbox semantics) against the real server. Go (`cd bridge && go test
-./...`): the unified bridge's three passes against a fixture Calibre
-library, handing over to the real server CLI.
+Three suites, all headless. Go server (`cd server && go test
+./...`): queue ordering, the 1 MB gate at the real boundary,
+reservation/replay semantics, token auth, empty-queue behaviour.
+Go bridge (`cd bridge && go test ./...`): the three passes against a
+fixture Calibre library, handing over to the real server binary.
+Python (`python3 -m unittest discover -s tests`): a `device.json`
+schema test whose allowed keys come from the firmware's own parser
+source, and a **device simulator** — a replay of the firmware's
+documented drain behaviour (templates, `.part` swap, outbox
+semantics) — driving the real Go server binary over HTTP, including
+a mid-download abort.
 
 ## Status
 
-Software-complete and fully tested off-device (2026-12-30). The event
+Software-complete and fully tested off-device (2026-12-30). The whole runtime — server and bridge — is Go: two static binaries, no interpreter, single-digit megabytes of resident memory for the always-on server (measured 7.6 MB RSS at idle). The event
 surface is documented against CrossPoint's develop branch; the reader
 it was built for runs CrossPoint 2.1.0, so the on-device confirmation
 is an arrival-day job:

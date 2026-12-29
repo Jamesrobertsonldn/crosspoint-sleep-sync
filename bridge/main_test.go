@@ -3,8 +3,10 @@ package main
 import (
 	"database/sql"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,16 +82,34 @@ func itoa(i int) string {
 	return string(rune('0' + i)) // fixture ids stay single-digit
 }
 
+var (
+	builtServer     string
+	buildServerErr  error
+	buildServerOnce sync.Once
+)
+
 func serverCLI(t *testing.T) string {
 	t.Helper()
-	path, err := filepath.Abs(filepath.Join("..", "server", "sleep_sync_queue.py"))
-	if err != nil {
-		t.Fatal(err)
+	buildServerOnce.Do(func() {
+		serverDir, err := filepath.Abs(filepath.Join("..", "server"))
+		if err != nil {
+			buildServerErr = err
+			return
+		}
+		out := filepath.Join(os.TempDir(), "sleep-sync-server-test")
+		cmd := exec.Command("go", "build", "-o", out, ".")
+		cmd.Dir = serverDir
+		if output, err := cmd.CombinedOutput(); err != nil {
+			buildServerErr = err
+			_ = output
+			return
+		}
+		builtServer = out
+	})
+	if buildServerErr != nil {
+		t.Skipf("queue server not built: %v", buildServerErr)
 	}
-	if _, err := os.Stat(path); err != nil {
-		t.Skip("queue server not present")
-	}
-	return path
+	return builtServer
 }
 
 func queueNames(t *testing.T, dataDir string) []string {

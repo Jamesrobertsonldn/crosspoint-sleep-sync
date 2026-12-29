@@ -1,33 +1,26 @@
 """Shared helpers for the sleep-sync test suite.
 
-Everything runs headless: the queue server is started in-process on an
-ephemeral loopback port, and the "device" is a small simulator that follows
-the firmware's documented and source-verified delivery path (see
-DeviceSimulator). No network beyond 127.0.0.1, no credentials on disk outside
-a per-test temporary directory.
+What remains here after the server moved to Go: the EPUB stand-in
+maker and the DeviceSimulator — a faithful replay of the firmware's
+event drain (crosspoint-reader src/util/PluginEvents.cpp), used by
+the integration tests to drive the real Go server binary over HTTP
+exactly the way the reader will.
 """
 from __future__ import annotations
 
 import http.client
 import json
-import os
 import re
-import sys
-import tempfile
-import threading
-import unittest
 from pathlib import Path
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "server"))
-import sleep_sync_queue as ssq  # noqa: E402
+DEVICE_JSON = ROOT / "plugin" / "device.json"
 
-PLUGIN_DIR = ROOT / "plugin"
-DEVICE_JSON = PLUGIN_DIR / "device.json"
 
-# A minimal stand-in for an EPUB: the ZIP local-file-header magic the reader's
-# EPUB parser looks for, plus a marker so tests can tell files apart.
+# A minimal stand-in for an EPUB: the ZIP local-file-header magic the
+# reader's EPUB parser looks for, plus a marker so tests can tell
+# files apart.
 def make_epub(marker: str, size: int | None = None) -> bytes:
     data = b"PK\x03\x04" + marker.encode("ascii")
     if size is not None:
@@ -35,83 +28,6 @@ def make_epub(marker: str, size: int | None = None) -> bytes:
             raise ValueError("size smaller than the header")
         data = data + b"." * (size - len(data))
     return data
-
-
-class TempDir(unittest.TestCase):
-    """Base case with a temporary data directory and an in-process server."""
-
-    token: bytes | None = b"test-token-0123456789"
-    max_bytes: int = ssq.DEFAULT_MAX_BYTES
-
-    def setUp(self) -> None:
-        Path("/tmp/opencode").mkdir(parents=True, exist_ok=True)
-        self.tmp = Path(tempfile.mkdtemp(prefix="sleepsync-", dir="/tmp/opencode"))
-        self.data_dir = self.tmp / "data"
-        self.src_dir = self.tmp / "src"
-        self.src_dir.mkdir()
-        self.server = ServerHarness(self.token, self.data_dir, self.max_bytes)
-        self.addCleanup(self.server.stop)
-        self.addCleanup(lambda: os.system(f"rm -rf '{self.tmp}'"))
-
-    # -- helpers -----------------------------------------------------------
-    def write_source(self, name: str, marker: str | None = None, size: int | None = None) -> Path:
-        path = self.src_dir / name
-        path.write_bytes(make_epub(marker or name, size))
-        return path
-
-    def enqueue(self, name: str, marker: str | None = None, size: int | None = None, expect: str = "queued") -> Path:
-        """Put a file in the queue the way the CLI does (copy, fresh mtime)."""
-        src = self.write_source(name, marker, size)
-        status, queued_as, _ = self.server.store.enqueue_file(src)
-        assert status == expect, status
-        base = self.server.store.oversize_dir if expect == "oversize" else self.server.store.queue_dir
-        return base / queued_as
-
-    def queue_names(self) -> list[str]:
-        return [p.name for p in self.server.store.pending()]
-
-    def served_names(self) -> list[str]:
-        return sorted(p.name for p in self.server.store.served_dir.iterdir() if p.is_file())
-
-    def oversize_names(self) -> list[str]:
-        return sorted(p.name for p in self.server.store.oversize_dir.iterdir() if p.is_file())
-
-
-class ServerHarness:
-    def __init__(self, token: bytes | None, data_dir: Path, max_bytes: int = ssq.DEFAULT_MAX_BYTES):
-        self.store = ssq.QueueStore(data_dir, max_bytes=max_bytes)
-        self.httpd = ssq.QueueHTTPServer(("127.0.0.1", 0), ssq.QueueHandler, self.store, token)
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
-        self.thread.start()
-        self.host, self.port = self.httpd.server_address[:2]
-        self.base = f"http://{self.host}:{self.port}"
-
-    def stop(self) -> None:
-        self.httpd.shutdown()
-        self.httpd.server_close()
-        self.thread.join(timeout=5)
-
-    def get(self, path: str, token: bytes | None = None, headers: dict | None = None,
-            bearer: bool = False):
-        """One GET. Returns (status, response headers, body)."""
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
-        try:
-            hdrs = dict(headers or {})
-            hdrs.setdefault("User-Agent", "CrossPoint")
-            if token is not None:
-                if bearer:
-                    hdrs["Authorization"] = f"Bearer {token.decode()}"
-                else:
-                    hdrs["X-Sync-Token"] = token.decode()
-            conn.request("GET", path, headers=hdrs)
-            resp = conn.getresponse()
-            body = resp.read()
-            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
-        finally:
-            conn.close()
-
-    def next(self, event_id: str, token: bytes | None = None):
-        return self.get(f"/next?id={event_id}", token)
 
 
 class DeviceSimulator:

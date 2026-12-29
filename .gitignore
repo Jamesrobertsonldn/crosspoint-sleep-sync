@@ -13,3 +13,7 @@ __pycache__/
 # Editors / OS
 .DS_Store
 *.swp
+
+# Built binaries
+sleep-sync-server
+sleep-sync-bridge

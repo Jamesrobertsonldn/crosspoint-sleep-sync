@@ -9,8 +9,9 @@ does, from its source.
 ## Layout
 
 - `plugin/` — reader-side package. `device.json` IS the plugin.
-- `server/sleep_sync_queue.py` — server + CLI (`serve`, `enqueue`,
-  `list`, `gen-token`). One file, stdlib only.
+- `server/` — the queue server + CLI (`serve`, `enqueue`, `list`,
+  `gen-token`), in Go, stdlib only. (Was Python until 2026-12-30;
+  ported for memory: ~8 MB RSS vs ~23 MB.)
 - `bridge/` — the single enqueue bridge, in Go: one binary, three
   passes (news / new books / Readeck). Replaced the three Python
   bridges on 2026-12-30.
@@ -23,10 +24,11 @@ does, from its source.
 ## Commands
 
 ```sh
-python3 -m unittest discover -s tests        # full suite, must be green
-python3 server/sleep_sync_queue.py serve --data-dir /tmp/ss --bind 127.0.0.1
-python3 server/sleep_sync_queue.py enqueue --data-dir /tmp/ss book.epub
-cd bridge && go test ./...                    # bridge suite, must be green
+cd server && go test ./... && go build -o sleep-sync-server .   # server suite + binary
+cd bridge && go test ./...                                     # bridge suite, must be green
+python3 -m unittest discover -s tests        # schema + device-simulator suites
+server/sleep-sync-server serve --data-dir /tmp/ss --bind 127.0.0.1
+server/sleep-sync-server enqueue --data-dir /tmp/ss book.epub
 bridge/sleep-sync-bridge --library <lib> --data-dir /tmp/ss --watch-dir <dir> --dry-run
 ```
 
@@ -35,12 +37,14 @@ bridge/sleep-sync-bridge --library <lib> --data-dir /tmp/ss --watch-dir <dir> --
 1. **The reader side stays declarative.** `device.json` only; no
    on-device code paths. If a behaviour seems to need one, it is out
    of scope — say so instead of inventing it.
-2. **Dependency-light.** The server is Python stdlib only and the
-   plugin is declarative JSON — no exceptions. The bridge is Go; its
-   one dependency is the pure-Go SQLite driver
-   (`modernc.org/sqlite`, pinned in `bridge/go.mod`) because Go's
-   stdlib has no SQLite. No other dependency lands without a reason
-   recorded here.
+2. **Dependency-light.** The runtime is Go: the server is stdlib
+   only, the plugin is declarative JSON — no exceptions. The bridge
+   carries one dependency, the pure-Go SQLite driver
+   (`modernc.org/sqlite`, pinned in `bridge/go.mod`), because Go's
+   stdlib has no SQLite and it must read Calibre's database. No
+   other dependency lands without a reason recorded here. Python
+   survives only in `tests/` (the device simulator + schema test),
+   which never ships to the reader or the mini.
 3. **The 1 MB gate is the firmware's cap**, enforced at enqueue AND
    before serving. Default 1,000,000 bytes.
 4. **Event-id dedupe is sacred.** Reservations are keyed by

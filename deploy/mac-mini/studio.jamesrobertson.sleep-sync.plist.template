@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Sleep Sync queue server, run as a user agent on the Mac mini.
-     install.sh substitutes __PYTHON3__, __SERVER__ and __DATA_DIR__.
+     install.sh substitutes __SERVER__ (the Go binary) and __DATA_DIR__.
      Binding is 0.0.0.0 so the reader can reach it on the home LAN and
      over the tailnet; the shared token is the access control, and the
      mini must never port-forward it. See docs/deployment.md. -->
@@ -11,7 +11,6 @@
 	<string>studio.jamesrobertson.sleep-sync</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>__PYTHON3__</string>
 		<string>__SERVER__</string>
 		<string>serve</string>
 		<string>--data-dir</string>

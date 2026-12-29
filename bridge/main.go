@@ -158,9 +158,9 @@ func handOver(files []string, dataDir, serverCLI string, dryRun bool) (int, erro
 		}
 		return len(files), nil
 	}
-	args := []string{serverCLI, "enqueue", "--data-dir", dataDir}
+	args := []string{"enqueue", "--data-dir", dataDir}
 	args = append(args, files...)
-	cmd := exec.Command("python3", args...)
+	cmd := exec.Command(serverCLI, args...)
 	out, err := cmd.CombinedOutput()
 	fmt.Print(string(out))
 	if err != nil {
@@ -175,10 +175,14 @@ func handOver(files []string, dataDir, serverCLI string, dryRun bool) (int, erro
 func defaultServerCLI() string {
 	exe, err := os.Executable()
 	if err == nil {
-		candidate := filepath.Join(filepath.Dir(exe), "..", "server", "sleep_sync_queue.py")
-		if _, err := os.Stat(candidate); err == nil {
-			return candidate
+		for _, candidate := range []string{
+			filepath.Join(filepath.Dir(exe), "sleep-sync-server"),
+			filepath.Join(filepath.Dir(exe), "..", "server", "sleep-sync-server"),
+		} {
+			if _, err := os.Stat(candidate); err == nil {
+				return candidate
+			}
 		}
 	}
-	return "sleep_sync_queue.py" // last resort: PATH lookup will fail loudly
+	return "sleep-sync-server" // last resort: PATH lookup will fail loudly
 }

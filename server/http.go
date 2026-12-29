@@ -1,0 +1,139 @@
+package main
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+)
+
+type queueHandler struct {
+	store *Store
+	token []byte // nil: no auth (loopback-only mode)
+}
+
+func (h *queueHandler) authorized(r *http.Request) bool {
+	if h.token == nil {
+		return true
+	}
+	presented := r.Header.Get("X-Sync-Token")
+	if presented == "" {
+		bearer := r.Header.Get("Authorization")
+		if len(bearer) >= 7 && strings.EqualFold(bearer[:7], "bearer ") {
+			presented = strings.TrimSpace(bearer[7:])
+		}
+	}
+	if presented == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(presented), h.token) == 1
+}
+
+func sendJSON(w http.ResponseWriter, status int, body []byte) {
+	w.Header().Set("Server", "SleepSyncQueue/"+version)
+	if status != http.StatusNoContent {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+	}
+	w.Header().Set("Connection", "close")
+	w.WriteHeader(status)
+	if body != nil && status != http.StatusNoContent {
+		w.Write(body)
+	}
+}
+
+func (h *queueHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	route := strings.TrimRight(r.URL.Path, "/")
+	if route == "" {
+		route = "/"
+	}
+	switch {
+	case route == "/health":
+		h.health(w, r)
+	case route != "/next":
+		sendJSON(w, http.StatusNotFound, []byte(`{"error":"not found"}`))
+	default:
+		if !h.authorized(r) {
+			log.Printf("WARNING GET /next from %s -> 401 (missing or wrong token)", remoteIP(r))
+			sendJSON(w, http.StatusUnauthorized, []byte(`{"error":"unauthorized"}`))
+			return
+		}
+		h.next(w, r)
+	}
+}
+
+func remoteIP(r *http.Request) string {
+	host := r.RemoteAddr
+	if i := strings.LastIndex(host, ":"); i >= 0 {
+		return host[:i]
+	}
+	return host
+}
+
+func (h *queueHandler) health(w http.ResponseWriter, r *http.Request) {
+	counts := h.store.Counts()
+	body, _ := json.Marshal(struct {
+		OK bool `json:"ok"`
+		Counts
+	}{OK: true, Counts: counts})
+	sendJSON(w, http.StatusOK, body)
+}
+
+func (h *queueHandler) next(w http.ResponseWriter, r *http.Request) {
+	rawID := r.URL.Query().Get("id")
+	eventID := classifyEventID(rawID)
+	if eventID == "" && rawID != "" {
+		log.Printf("WARNING request id=%q is not a usable event id; serving without dedupe", rawID)
+	}
+	path, replay, ok := h.store.Reserve(eventID)
+	if !ok {
+		log.Printf("INFO GET /next id=%s -> 204 (queue empty)", dash(rawID))
+		sendJSON(w, http.StatusNoContent, nil)
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		sendJSON(w, http.StatusInternalServerError, []byte(`{"error":"stat failed"}`))
+		return
+	}
+	fh, err := os.Open(path)
+	if err != nil {
+		sendJSON(w, http.StatusInternalServerError, []byte(`{"error":"open failed"}`))
+		return
+	}
+	defer fh.Close()
+	w.Header().Set("Server", "SleepSyncQueue/"+version)
+	w.Header().Set("Content-Type", "application/epub+zip")
+	w.Header().Set("Content-Length", fmt.Sprint(info.Size()))
+	w.Header().Set("X-Sync-Filename", url.PathEscape(info.Name()))
+	w.Header().Set("Connection", "close")
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.CopyBuffer(w, fh, make([]byte, 64*1024)); err != nil {
+		// The response did not complete: the file stays where it is
+		// and the reservation is kept, so a retry of the same id
+		// serves it again.
+		log.Printf("WARNING GET /next id=%s -> client went away (%v) during %s; kept for retry",
+			dash(rawID), err, info.Name())
+		return
+	}
+	final := h.store.Complete(path, eventID)
+	replayNote := ""
+	if replay {
+		replayNote = " replay"
+	}
+	log.Printf("INFO GET /next id=%s -> 200 %s (%d bytes)%s", dash(rawID), final, info.Size(), replayNote)
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+var _ = url.URL{}
