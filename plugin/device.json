@@ -1,0 +1,14 @@
+{
+  "title": "Sleep Sync",
+  "description": "Fetches queued EPUBs from your queue server each time the reader goes to sleep",
+  "config": { "file": "config.json" },
+  "events": {
+    "sleep.enter": {
+      "download": {
+        "url": "{cfg.server}/next?id={event.id}",
+        "headers": { "X-Sync-Token": "{cfg.token}" },
+        "dest": "/Books/Sync/{event.id}.epub"
+      }
+    }
+  }
+}

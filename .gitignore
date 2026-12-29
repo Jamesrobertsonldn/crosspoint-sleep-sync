@@ -1,0 +1,15 @@
+# Runtime state written by the queue server (queue/, served/, oversize/, state.json, token)
+sleep-sync-data/
+*.token
+
+# Never commit the reader-side config: it carries the shared token.
+plugin/config.json
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Editors / OS
+.DS_Store
+*.swp
