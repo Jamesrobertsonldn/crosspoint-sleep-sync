@@ -12,7 +12,7 @@ local agent; this document is the contract it builds to.
 | Server code | `~/.local/share/sleep-sync/sleep_sync_queue.py` |
 | Data dir (queue/, served/, oversize/, state.json, token, server.log) | `~/Library/Application Support/SleepSync` |
 | launchd agent | `~/Library/LaunchAgents/studio.jamesrobertson.sleep-sync.plist` |
-| Bridges | this repo's `bridges/`, run from the checkout |
+| Bridge | `bridge/sleep-sync-bridge` (Go binary, built from this repo) |
 | Calibre library | `~/Books/Calibre Library` |
 
 ## Install
@@ -38,17 +38,26 @@ python3 ~/.local/share/sleep-sync/sleep_sync_queue.py list \
 launchctl print gui/$(id -u)/studio.jamesrobertson.sleep-sync | head
 ```
 
-## Bridges (scheduled on the mini)
+## Bridge (scheduled on the mini)
 
-Run from the repo checkout; each takes `--dry-run` and keeps its state
-file in the data dir. Suggested cadence (launchd StartCalendarInterval
-or an existing scheduler — one mechanism, not both):
+One Go binary, three passes (news / new books / Readeck), one state
+file (`<data dir>/bridge-state.json`). Build it on the mini
+(`cd bridge && go build -o sleep-sync-bridge .`) or copy in a
+prebuilt darwin/arm64 binary. It hands files to the server's enqueue
+CLI, so `python3` and the installed server stay on the mini.
 
-| Bridge | When | Command sketch |
-|---|---|---|
-| news | ~06:45, after Calibre's 06:30 fetch | `news_bridge.py --library ~/Books/Calibre\ Library --data-dir <data>` |
-| calibre | hourly | `calibre_bridge.py --library ... --data-dir <data>` (first run enqueues nothing; `--backfill N` once if wanted) |
-| readeck | hourly | `readeck_bridge.py --watch-dir <Readeck export folder> --data-dir <data>` |
+Suggested cadence: hourly, plus one run at ~06:45 so the morning
+news (Calibre fetches at 06:30) is queued before breakfast. One
+mechanism (launchd StartCalendarInterval or an existing scheduler),
+not both:
+
+```sh
+sleep-sync-bridge --library ~/Books/Calibre\ Library     --data-dir ~/Library/Application\ Support/SleepSync     --watch-dir <Readeck export folder>     --server-cli ~/.local/share/sleep-sync/sleep_sync_queue.py
+```
+
+First books run enqueues nothing (it primes the high-water mark);
+add `--backfill N` once if the N most recent books should go over
+immediately. `--dry-run` prints the plan and changes nothing.
 
 ## Calibre OPDS on the home LAN (one-time fix)
 

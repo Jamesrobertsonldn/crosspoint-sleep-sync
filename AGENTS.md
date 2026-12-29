@@ -11,8 +11,9 @@ does, from its source.
 - `plugin/` — reader-side package. `device.json` IS the plugin.
 - `server/sleep_sync_queue.py` — server + CLI (`serve`, `enqueue`,
   `list`, `gen-token`). One file, stdlib only.
-- `bridges/` — `news_bridge.py`, `calibre_bridge.py`,
-  `readeck_bridge.py`, sharing `common.py` + `calibre_lib.py`.
+- `bridge/` — the single enqueue bridge, in Go: one binary, three
+  passes (news / new books / Readeck). Replaced the three Python
+  bridges on 2026-12-30.
 - `deploy/mac-mini/` — installer + launchd template.
 - `docs/` — `research.md` (firmware ground truth), `deployment.md`
   (mini runbook).
@@ -25,7 +26,8 @@ does, from its source.
 python3 -m unittest discover -s tests        # full suite, must be green
 python3 server/sleep_sync_queue.py serve --data-dir /tmp/ss --bind 127.0.0.1
 python3 server/sleep_sync_queue.py enqueue --data-dir /tmp/ss book.epub
-python3 bridges/news_bridge.py --library <lib> --data-dir /tmp/ss --dry-run
+cd bridge && go test ./...                    # bridge suite, must be green
+bridge/sleep-sync-bridge --library <lib> --data-dir /tmp/ss --watch-dir <dir> --dry-run
 ```
 
 ## Invariants — never regress these
@@ -33,8 +35,12 @@ python3 bridges/news_bridge.py --library <lib> --data-dir /tmp/ss --dry-run
 1. **The reader side stays declarative.** `device.json` only; no
    on-device code paths. If a behaviour seems to need one, it is out
    of scope — say so instead of inventing it.
-2. **Stdlib only**, everywhere (server, bridges, tests). No pip
-   installs, no vendored deps.
+2. **Dependency-light.** The server is Python stdlib only and the
+   plugin is declarative JSON — no exceptions. The bridge is Go; its
+   one dependency is the pure-Go SQLite driver
+   (`modernc.org/sqlite`, pinned in `bridge/go.mod`) because Go's
+   stdlib has no SQLite. No other dependency lands without a reason
+   recorded here.
 3. **The 1 MB gate is the firmware's cap**, enforced at enqueue AND
    before serving. Default 1,000,000 bytes.
 4. **Event-id dedupe is sacred.** Reservations are keyed by

@@ -31,7 +31,7 @@ with a mechanism the firmware already has — the plugin **event system**:
 |---|---|
 | `plugin/` | The reader-side plugin package: `device.json` (the whole plugin), `manifest.json`, a config example, and its own README with install steps. |
 | `server/` | `sleep_sync_queue.py` — the queue server and enqueue CLI. Python 3 stdlib only, no dependencies. |
-| `bridges/` | The three enqueue bridges (news, Calibre books, Readeck exports), stdlib only, each with `--dry-run`. |
+| `bridge/` | The single enqueue bridge, written in Go: one static binary running three passes (news, new Calibre books, Readeck exports), with `--dry-run`. |
 | `deploy/mac-mini/` | Installer + launchd agent for running the server on a Mac mini. |
 | `docs/research.md` | How the event system actually works, verified against the firmware source and two shipping plugins. |
 | `docs/deployment.md` | The Mac mini + Calibre runbook. |
@@ -72,8 +72,9 @@ built around that:
 
 Server: `deploy/mac-mini/install.sh` on the Mac (or run
 `server/sleep_sync_queue.py serve --data-dir DIR --bind 0.0.0.0`
-anywhere with Python 3). Bridges: schedule the three scripts in
-`bridges/` — see `docs/deployment.md`.
+anywhere with Python 3). Bridge: `cd bridge && go build` (or take a
+release binary), then schedule the one binary — see
+`docs/deployment.md`.
 
 Reader: copy `plugin/` into the plugins folder on the SD card, create
 `/Books/Sync/` (the firmware cannot create folders), and write
@@ -86,13 +87,15 @@ Reader: copy `plugin/` into the plugins folder on the SD card, create
 python3 -m unittest discover -s tests
 ```
 
-54 tests, all headless: queue ordering, the 1 MB gate at the real
-boundary, token auth, empty-queue behaviour, event-id dedupe end to
-end, a `device.json` schema test whose allowed keys come from the
-firmware's own parser source, a **device simulator** that replays the
+Two suites, all headless. Python (`python3 -m unittest discover -s
+tests`): queue ordering, the 1 MB gate at the real boundary, token
+auth, empty-queue behaviour, event-id dedupe end to end, a
+`device.json` schema test whose allowed keys come from the firmware's
+own parser source, and a **device simulator** that replays the
 firmware's documented drain behaviour (templates, `.part` swap,
-outbox semantics) against the real server, and the three bridges
-against a fixture Calibre library.
+outbox semantics) against the real server. Go (`cd bridge && go test
+./...`): the unified bridge's three passes against a fixture Calibre
+library, handing over to the real server CLI.
 
 ## Status
 
