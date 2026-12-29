@@ -1,10 +1,10 @@
 # AGENTS.md — working in this repo
 
-CrossPoint Sleep Sync: a declarative plugin + stdlib queue server +
-bridges that deliver queued EPUBs to a CrossPoint reader at sleep
-entry. Read `README.md` for the user view and `docs/research.md`
-before touching the plugin — it records what the firmware actually
-does, from its source.
+CrossPoint Sleep Sync: a declarative plugin + two Go binaries
+(queue server and bridge) that deliver queued EPUBs to a CrossPoint
+reader at sleep entry. Read `README.md` for the user view and
+`docs/research.md` before touching the plugin — it records what the
+firmware actually does, from its source.
 
 ## Layout
 
@@ -18,8 +18,10 @@ does, from its source.
 - `deploy/mac-mini/` — installer + launchd template.
 - `docs/` — `research.md` (firmware ground truth), `deployment.md`
   (mini runbook).
-- `tests/` — unittest suite; `tests/helpers.py` holds the server
-  harness and the DeviceSimulator.
+- `tests/` — Python, dev-only: the `device.json` schema test and the
+  DeviceSimulator integration tests, which build the Go server and
+  drive it over HTTP. `tests/helpers.py` holds `make_epub` and the
+  DeviceSimulator itself.
 
 ## Commands
 
@@ -65,7 +67,7 @@ bridge/sleep-sync-bridge --library <lib> --data-dir /tmp/ss --watch-dir <dir> --
    network, personal data, or real tokens. Fixture tokens must read
    as fixtures (`test-token-…`).
 9. **The enqueue status strings are an API** (`queued` / `oversize` /
-   `exists`): the CLI's exit code (0 / 2) and the bridges depend on
+   `exists`): the CLI's exit code (0 / 2) and the bridge depend on
    them. A file routed to `oversize/` reports `oversize`, full stop.
 
 ## Changing device.json
@@ -77,7 +79,9 @@ the plugin in the same commit, and re-run the full suite.
 
 ## Verification
 
-- Tests green before every commit; new behaviour lands with a test.
+- All three suites green before every commit (`go test` in `server/`
+  and `bridge/`, unittest in `tests/`), `go vet` clean; new behaviour
+  lands with a test.
 - The DeviceSimulator mirrors the firmware's drain semantics — if
   you change delivery behaviour, the simulator is the first thing to
   reconcile against `docs/research.md`.
