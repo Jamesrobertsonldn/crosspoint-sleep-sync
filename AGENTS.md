@@ -1,0 +1,75 @@
+# AGENTS.md — working in this repo
+
+CrossPoint Sleep Sync: a declarative plugin + stdlib queue server +
+bridges that deliver queued EPUBs to a CrossPoint reader at sleep
+entry. Read `README.md` for the user view and `docs/research.md`
+before touching the plugin — it records what the firmware actually
+does, from its source.
+
+## Layout
+
+- `plugin/` — reader-side package. `device.json` IS the plugin.
+- `server/sleep_sync_queue.py` — server + CLI (`serve`, `enqueue`,
+  `list`, `gen-token`). One file, stdlib only.
+- `bridges/` — `news_bridge.py`, `calibre_bridge.py`,
+  `readeck_bridge.py`, sharing `common.py` + `calibre_lib.py`.
+- `deploy/mac-mini/` — installer + launchd template.
+- `docs/` — `research.md` (firmware ground truth), `deployment.md`
+  (mini runbook).
+- `tests/` — unittest suite; `tests/helpers.py` holds the server
+  harness and the DeviceSimulator.
+
+## Commands
+
+```sh
+python3 -m unittest discover -s tests        # full suite, must be green
+python3 server/sleep_sync_queue.py serve --data-dir /tmp/ss --bind 127.0.0.1
+python3 server/sleep_sync_queue.py enqueue --data-dir /tmp/ss book.epub
+python3 bridges/news_bridge.py --library <lib> --data-dir /tmp/ss --dry-run
+```
+
+## Invariants — never regress these
+
+1. **The reader side stays declarative.** `device.json` only; no
+   on-device code paths. If a behaviour seems to need one, it is out
+   of scope — say so instead of inventing it.
+2. **Stdlib only**, everywhere (server, bridges, tests). No pip
+   installs, no vendored deps.
+3. **The 1 MB gate is the firmware's cap**, enforced at enqueue AND
+   before serving. Default 1,000,000 bytes.
+4. **Event-id dedupe is sacred.** Reservations are keyed by
+   `{event.id}`; a replay re-serves the same file; only a completed
+   response completes a reservation. Only *unserved* reservations
+   take a filename out of the queue (a served file lives in
+   `served/`; tomorrow's `news.epub` must not be blocked by
+   yesterday's).
+5. **Empty queue = 204**, never 404. A 404 is a failed delivery in
+   the firmware's eyes and retries forever.
+6. **Unique dest per delivery** (`{event.id}` in the path). Nothing
+   overwrites a book already on the reader.
+7. **No credentials in the repo.** The shared token is generated at
+   install time into the data dir (mode 600) or `SLEEP_SYNC_TOKEN`;
+   config files in the repo carry placeholders only.
+8. **This repo is public.** Docs, examples and tests use placeholders
+   only — never real hostnames, tailnet names, LAN IPs from an actual
+   network, personal data, or real tokens. Fixture tokens must read
+   as fixtures (`test-token-…`).
+9. **The enqueue status strings are an API** (`queued` / `oversize` /
+   `exists`): the CLI's exit code (0 / 2) and the bridges depend on
+   them. A file routed to `oversize/` reports `oversize`, full stop.
+
+## Changing device.json
+
+The allowed keys are pinned by `tests/test_plugin_schema.py` from the
+firmware parser (`src/util/PluginEvents.cpp`, develop). If the
+firmware grows a key: update `docs/research.md`, the schema test and
+the plugin in the same commit, and re-run the full suite.
+
+## Verification
+
+- Tests green before every commit; new behaviour lands with a test.
+- The DeviceSimulator mirrors the firmware's drain semantics — if
+  you change delivery behaviour, the simulator is the first thing to
+  reconcile against `docs/research.md`.
+- Nothing here is verified on hardware until the arrival-day protocol
+  (README → Status) has run on a real reader. Never claim otherwise.
