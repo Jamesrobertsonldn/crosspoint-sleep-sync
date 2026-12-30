@@ -22,12 +22,15 @@ deploy/mac-mini/install.sh          # add --load to start it now
 ```
 
 Idempotent. The installer generates the shared token on first run
-(`<data dir>/token`, mode 600) and prints it once — it goes into the
-plugin's `config.json` on the reader's SD card, together with the
-server URL (`http://<mini LAN address>:8788`; the tailnet address
-works too). The server binds 0.0.0.0 on the mini: reachable on the
-home LAN and the tailnet, guarded by the token, and it must never be
-port-forwarded or exposed publicly.
+(`<data dir>/token`, mode 600) without displaying its value. The
+server binds to loopback only. Use a verified TLS-terminating private
+reverse proxy for the reader, preserving existing route mappings.
+For a tailnet-enabled client, for example, use the HTTPS route on an
+existing Tailscale Serve listener. Do not enable Funnel or public
+port forwarding. A reader without tailnet access needs an independently
+verified private home-LAN route with trusted TLS. Never send the shared
+token over plain HTTP. Transfer it directly from the owner-only file
+to the device configuration; never log or mail it.
 
 Checks:
 
@@ -55,29 +58,28 @@ not both:
 sleep-sync-bridge --library ~/Books/Calibre\ Library     --data-dir ~/Library/Application\ Support/SleepSync     --watch-dir <Readeck export folder>     --server-cli ~/.local/share/sleep-sync/sleep-sync-server
 ```
 
-First books run enqueues nothing (it primes the high-water mark);
-add `--backfill N` once if the N most recent books should go over
-immediately. `--dry-run` prints the plan and changes nothing.
+Before scheduling, do a dry run (`--dry-run` changes nothing). Then
+run once with `--prime-only` for the enabled lanes to baseline existing
+ordinary books, recent news and Readeck files without enqueuing them.
+Repeat the dry run to verify zero backlog. A prime is not a delivery
+receipt. Only enable the regular schedule after the test passes; add
+`--backfill N` deliberately and separately if the user requests it.
 
-## Calibre OPDS on the home LAN (one-time fix)
+## Calibre OPDS on the home LAN
 
-Today the mini's Calibre content server listens on loopback only, so
-the reader cannot browse the library over home Wi-Fi (the push routes
-— Calibre Wireless via the CrossPoint plugin — are unaffected). Fix:
-change the calibre-server launch arguments from `--listen-on
-127.0.0.1` to the LAN interface (or 0.0.0.0), keep Calibre's user
-authentication enabled for the content server, and do not enable
-local write access from the LAN. Verify from a *different* device on
-the LAN (not loopback): `http://<mini LAN address>:8080/opds` should
-answer and require the Calibre credentials. Any existing Tailscale Serve route to the same Calibre
-(`https://<mac-name>.<tailnet-name>.ts.net/calibre`) is separate
-and stays untouched. Never expose the content server
-publicly.
+Keep the existing loopback Calibre listener and existing private tailnet
+HTTPS route intact. For a reader on home Wi-Fi, verify a separate
+private authenticated HTTPS route that works with the device's DNS
+and certificate validation. Do not open an all-interface plaintext
+listener, share credentials in URLs, or grant local write access.
+Verify OPDS from a different authorized device; the absence of an
+actual reader test is a hold, not a successful pairing.
 
 ## Token rotation
 
 ```sh
 launchctl bootout gui/$(id -u)/studio.jamesrobertson.sleep-sync
+umask 077
 ~/.local/share/sleep-sync/sleep-sync-server gen-token \
   > ~/Library/Application\ Support/SleepSync/token
 chmod 600 ~/Library/Application\ Support/SleepSync/token

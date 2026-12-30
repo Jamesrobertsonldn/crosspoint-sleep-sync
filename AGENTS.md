@@ -54,21 +54,28 @@ bridge/sleep-sync-bridge --library <lib> --data-dir /tmp/ss --watch-dir <dir> --
    response completes a reservation. Only *unserved* reservations
    take a filename out of the queue (a served file lives in
    `served/`; tomorrow's `news.epub` must not be blocked by
-   yesterday's).
+   yesterday's). A known event whose exact reserved bytes are unavailable
+   must fail retryably, never be reassigned to the next book or report an
+   empty queue.
 5. **Empty queue = 204**, never 404. A 404 is a failed delivery in
    the firmware's eyes and retries forever.
 6. **Unique dest per delivery** (`{event.id}` in the path). Nothing
    overwrites a book already on the reader.
 7. **No credentials in the repo.** The shared token is generated at
    install time into the data dir (mode 600) or `SLEEP_SYNC_TOKEN`;
-   config files in the repo carry placeholders only.
+   config files in the repo carry placeholders only. The installer binds
+   loopback and never prints the token; the reader uses an independently
+   verified private HTTPS route.
 8. **This repo is public.** Docs, examples and tests use placeholders
    only — never real hostnames, tailnet names, LAN IPs from an actual
    network, personal data, or real tokens. Fixture tokens must read
    as fixtures (`test-token-…`).
 9. **The enqueue status strings are an API** (`queued` / `oversize` /
    `exists`): the CLI's exit code (0 / 2) and the bridge depend on
-   them. A file routed to `oversize/` reports `oversize`, full stop.
+   them. A file routed to `oversize/` reports `oversize`, but any real
+   error in the batch must dominate oversize and return 1 regardless of
+   input order. Baseline all enabled bridge lanes with `--prime-only`
+   before scheduled use; priming is not a delivery receipt.
 
 ## Changing device.json
 

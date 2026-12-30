@@ -15,7 +15,7 @@
 //	sudo -u user sleep-sync-bridge \
 //	    --library "~/Books/Calibre Library" \
 //	    --data-dir ~/Library/Application\ Support/SleepSync \
-//	    --watch-dir ~/Books/readeck-out [--dry-run] [--backfill 5]
+//	    --watch-dir ~/Books/readeck-out [--prime-only] [--dry-run] [--backfill 5]
 package main
 
 import (
@@ -36,14 +36,25 @@ func main() {
 		dataDir   = flag.String("data-dir", "", "queue server data dir (required)")
 		watchDir  = flag.String("watch-dir", "", "Readeck export folder (empty: skip)")
 		statePath = flag.String("state", "", "state file (default <data-dir>/bridge-state.json)")
-		serverCLI = flag.String("server-cli", "", "path to sleep_sync_queue.py (default: ../server/ relative to this binary's source tree, else required)")
-		dryRun    = flag.Bool("dry-run", false, "print what would be enqueued; change nothing")
+		serverCLI = flag.String("server-cli", "", "path to sleep-sync-server (default: beside this binary, ../server/, or PATH)")
+		dryRun    = flag.Bool("dry-run", false, "preview the operation without enqueueing or changing state")
+		primeOnly = flag.Bool("prime-only", false, "mark current eligible items in enabled lanes as the baseline; never enqueue")
 		backfill  = flag.Int("backfill", 0, "on the first books pass, enqueue the N most recent books")
 		noNews    = flag.Bool("no-news", false, "skip the news pass")
 		noBooks   = flag.Bool("no-books", false, "skip the new-books pass")
 		noReadeck = flag.Bool("no-readeck", false, "skip the Readeck pass")
 	)
 	flag.Parse()
+	backfillSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "backfill" {
+			backfillSet = true
+		}
+	})
+	if *primeOnly && backfillSet {
+		fmt.Fprintln(os.Stderr, "sleep-sync-bridge: --prime-only cannot be combined with --backfill")
+		os.Exit(1)
+	}
 	if *dataDir == "" {
 		fmt.Fprintln(os.Stderr, "sleep-sync-bridge: --data-dir is required")
 		os.Exit(1)
@@ -70,22 +81,41 @@ func main() {
 		}
 	}
 
-	total := 0
 	run := func(name string, picks []string) {
+		if *primeOnly {
+			if *dryRun {
+				fmt.Printf("%s: %d would be marked as baseline (no enqueue)\n", name, len(picks))
+			} else {
+				fmt.Printf("%s: %d marked as baseline (no enqueue)\n", name, len(picks))
+			}
+			return
+		}
 		n, err := handOver(picks, *dataDir, *serverCLI, *dryRun)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "sleep-sync-bridge: %s pass: %v\n", name, err)
 			os.Exit(1)
 		}
-		fmt.Printf("%s: %d handed to the queue\n", name, n)
-		total += n
+		if *dryRun {
+			fmt.Printf("%s: %d would be handed to the queue\n", name, n)
+		} else {
+			fmt.Printf("%s: %d handed to the queue\n", name, n)
+		}
 	}
 
 	if *library != "" && !*noNews {
-		run("news", newsPicks(books, st, time.Now().UTC().Format(calibreTimeFormat)))
+		nowUTC := time.Now().UTC().Format(calibreTimeFormat)
+		if *primeOnly {
+			run("news", primeNews(books, st, nowUTC))
+		} else {
+			run("news", newsPicks(books, st, nowUTC))
+		}
 	}
 	if *library != "" && !*noBooks {
-		run("books", bookPicks(books, st, *backfill))
+		if *primeOnly {
+			run("books", primeBooks(books, st))
+		} else {
+			run("books", bookPicks(books, st, *backfill))
+		}
 	}
 	if *watchDir != "" && !*noReadeck {
 		picks, err := readeckPicks(*watchDir, st)
@@ -102,7 +132,6 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	_ = total
 }
 
 // readeckPicks: EPUBs in the folder whose name+content are new.

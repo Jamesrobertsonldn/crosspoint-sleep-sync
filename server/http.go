@@ -8,7 +8,6 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 )
 
@@ -92,18 +91,19 @@ func (h *queueHandler) next(w http.ResponseWriter, r *http.Request) {
 	}
 	path, replay, ok := h.store.Reserve(eventID)
 	if !ok {
+		if replay {
+			log.Printf("WARNING GET /next id=%s -> 503 (reserved file unavailable)", dash(rawID))
+			sendJSON(w, http.StatusServiceUnavailable, []byte(`{"error":"reserved file unavailable"}`))
+			return
+		}
 		log.Printf("INFO GET /next id=%s -> 204 (queue empty)", dash(rawID))
 		sendJSON(w, http.StatusNoContent, nil)
 		return
 	}
-	info, err := os.Stat(path)
+	fh, info, err := h.store.openReserved(path, eventID)
 	if err != nil {
-		sendJSON(w, http.StatusInternalServerError, []byte(`{"error":"stat failed"}`))
-		return
-	}
-	fh, err := os.Open(path)
-	if err != nil {
-		sendJSON(w, http.StatusInternalServerError, []byte(`{"error":"open failed"}`))
+		log.Printf("WARNING GET /next id=%s: %v", dash(rawID), err)
+		sendJSON(w, http.StatusServiceUnavailable, []byte(`{"error":"reserved file unavailable"}`))
 		return
 	}
 	defer fh.Close()
@@ -113,7 +113,9 @@ func (h *queueHandler) next(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Sync-Filename", url.PathEscape(info.Name()))
 	w.Header().Set("Connection", "close")
 	w.WriteHeader(http.StatusOK)
-	if _, err := io.CopyBuffer(w, fh, make([]byte, 64*1024)); err != nil {
+	// Stream at most the verified length even if the underlying file
+	// changes; a short transfer must not commit the reservation.
+	if _, err := io.CopyN(w, fh, info.Size()); err != nil {
 		// The response did not complete: the file stays where it is
 		// and the reservation is kept, so a retry of the same id
 		// serves it again.

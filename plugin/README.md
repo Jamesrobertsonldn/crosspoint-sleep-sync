@@ -15,10 +15,12 @@ Setup
 
 2. Copy config.example.json to config.json in this folder and edit it:
 
-     server   where the queue server listens, e.g. http://192.168.1.50:8788
+     server   verified private HTTPS queue route, e.g. https://reader.example.invalid/sleep-sync
      token    the shared token the server was started with
 
    Keep it as plain JSON with exactly those two keys. 2 KB maximum.
+   Verify the reader can reach that private HTTPS route and validate its
+   certificate before entering the token. Never share or log the token.
 
 3. Settings > Connectivity > Plugins must be Enabled. Home > Plugins lists
    "Sleep Sync" and the events it receives (sleep.enter).

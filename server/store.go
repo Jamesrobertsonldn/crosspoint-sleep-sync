@@ -57,6 +57,9 @@ type reservation struct {
 	File   string `json:"file"`
 	Served bool   `json:"served"`
 	TS     int64  `json:"ts"`
+	// Optional for compatibility with existing reservations. New entries
+	// pin the actual bytes, not just a reusable filename.
+	SHA256 string `json:"sha256,omitempty"`
 }
 
 type state struct {
@@ -315,21 +318,28 @@ func (s *Store) Counts() Counts {
 // Reserve picks the file for this request and remembers it under
 // eventID. Returns (path, replay, ok). A replayed id returns the file
 // it was reserved for, from served/ (its earlier response completed)
-// or queue/ (it did not).
+// or queue/ (it did not). A replay whose exact file is unavailable
+// returns replay=true, ok=false, distinct from an empty queue.
 func (s *Store) Reserve(eventID string) (string, bool, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if eventID != "" {
 		if entry, ok := s.state.Reservations[eventID]; ok {
-			for _, dir := range []string{s.servedDir(), s.queueDir()} {
-				candidate := filepath.Join(dir, entry.File)
-				if servable(candidate) {
-					return candidate, true, true
-				}
+			// A filename can simultaneously exist in both directories (for
+			// example yesterday's and today's news). The reservation's phase,
+			// not whichever path happens to exist, identifies its exact copy.
+			dir := s.queueDir()
+			if entry.Served {
+				dir = s.servedDir()
 			}
-			log.Printf("WARNING reservation %s points at missing %s; forgetting it", eventID, entry.File)
-			delete(s.state.Reservations, eventID)
-			s.saveStateLocked()
+			candidate := filepath.Join(dir, entry.File)
+			if s.reservationMatches(candidate, entry) {
+				return candidate, true, true
+			}
+			// Never silently reassign a known event or clear it as an empty
+			// queue: that would lose the retry or deliver a different book.
+			log.Printf("WARNING reservation %s points at unavailable %s; preserving it", eventID, candidate)
+			return "", true, false
 		}
 	}
 	files := s.pendingLocked()
@@ -338,7 +348,12 @@ func (s *Store) Reserve(eventID string) (string, bool, bool) {
 	}
 	path := files[0].path
 	if eventID != "" {
-		s.state.Reservations[eventID] = reservation{File: files[0].name, Served: false, TS: time.Now().Unix()}
+		digest, err := queueDigest(path)
+		if err != nil {
+			log.Printf("WARNING cannot pin queued file %s: %v", path, err)
+			return "", true, false
+		}
+		s.state.Reservations[eventID] = reservation{File: files[0].name, Served: false, TS: time.Now().Unix(), SHA256: digest}
 		s.evictLocked()
 		s.saveStateLocked()
 		log.Printf("INFO reserved %s for id=%s", files[0].name, eventID)
@@ -348,19 +363,81 @@ func (s *Store) Reserve(eventID string) (string, bool, bool) {
 	return path, false, true
 }
 
+// openReserved validates the path's current reservation while opening
+// the actual file under the store mutex. A duplicate handler may have
+// completed the reservation between Reserve and this call; it must
+// retry rather than opening a newly enqueued file at the stale path.
+func (s *Store) openReserved(path, eventID string) (*os.File, os.FileInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var expectedDigest string
+	if eventID != "" {
+		entry, ok := s.state.Reservations[eventID]
+		dir := s.queueDir()
+		if entry.Served {
+			dir = s.servedDir()
+		}
+		if !ok || path != filepath.Join(dir, entry.File) {
+			return nil, nil, fmt.Errorf("reservation changed before open")
+		}
+		expectedDigest = entry.SHA256
+	}
+	fh, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := fh.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > s.MaxBytes {
+		fh.Close()
+		return nil, nil, fmt.Errorf("reserved file unavailable or over size limit")
+	}
+	if expectedDigest != "" {
+		h := sha256.New()
+		n, err := io.Copy(h, io.LimitReader(fh, s.MaxBytes+1))
+		if err != nil || n != info.Size() || fmt.Sprintf("%x", h.Sum(nil)) != expectedDigest {
+			fh.Close()
+			return nil, nil, fmt.Errorf("reserved file bytes changed")
+		}
+		if _, err := fh.Seek(0, io.SeekStart); err != nil {
+			fh.Close()
+			return nil, nil, err
+		}
+	}
+	return fh, info, nil
+}
+
 // Complete marks a finished response: queue/<f> moves to served/ and
 // the reservation is updated to the final name.
 func (s *Store) Complete(path, eventID string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A delayed duplicate completion must not move a newer queue file
+	// that has since reused this filename. Completed reservations already
+	// identify their final copy, so there is no further state to mutate.
+	if eventID != "" {
+		entry, ok := s.state.Reservations[eventID]
+		if !ok {
+			return path
+		}
+		if entry.Served {
+			return filepath.Join(s.servedDir(), entry.File)
+		}
+		if path != filepath.Join(s.queueDir(), entry.File) || !s.reservationMatches(path, entry) {
+			return path
+		}
+	}
 	final := path
 	if filepath.Dir(path) == s.queueDir() {
 		target, err := uniqueName(s.servedDir(), filepath.Base(path))
-		if err == nil {
-			if err := os.Rename(path, target); err == nil {
-				final = target
-			}
+		if err != nil {
+			log.Printf("WARNING cannot complete %s: %v; preserving reservation", path, err)
+			return path
 		}
+		if err := os.Rename(path, target); err != nil {
+			log.Printf("WARNING cannot complete %s: %v; preserving reservation", path, err)
+			return path
+		}
+		final = target
 	}
 	if eventID != "" {
 		if entry, ok := s.state.Reservations[eventID]; ok {
@@ -373,21 +450,38 @@ func (s *Store) Complete(path, eventID string) string {
 	return final
 }
 
-func sameContent(a, b string) bool {
-	digest := func(p string) (string, error) {
-		fh, err := os.Open(p)
-		if err != nil {
-			return "", err
-		}
-		defer fh.Close()
-		h := sha256.New()
-		if _, err := io.Copy(h, fh); err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("%x", h.Sum(nil)), nil
+// reservationMatches prevents a known event from being rebound to
+// different bytes, and applies the same size gate even on replay.
+func (s *Store) reservationMatches(path string, entry reservation) bool {
+	info, err := os.Stat(path)
+	if err != nil || !servable(path) || info.Size() > s.MaxBytes {
+		return false
 	}
-	da, err1 := digest(a)
-	db, err2 := digest(b)
+	if entry.SHA256 == "" {
+		// Old version-1 reservations lacked a content digest. Their
+		// persisted phase still identifies the only eligible directory.
+		return true
+	}
+	digest, err := queueDigest(path)
+	return err == nil && digest == entry.SHA256
+}
+
+func queueDigest(path string) (string, error) {
+	fh, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer fh.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, fh); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+func sameContent(a, b string) bool {
+	da, err1 := queueDigest(a)
+	db, err2 := queueDigest(b)
 	return err1 == nil && err2 == nil && da == db
 }
 
