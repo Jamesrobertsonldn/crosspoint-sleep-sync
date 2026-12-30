@@ -47,12 +47,18 @@ func sendJSON(w http.ResponseWriter, status int, body []byte) {
 }
 
 func (h *queueHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	route := strings.TrimRight(r.URL.Path, "/")
 	if route == "" {
 		route = "/"
 	}
 	switch {
 	case route == "/health":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			sendJSON(w, http.StatusMethodNotAllowed, []byte(`{"error":"method not allowed"}`))
+			return
+		}
 		h.health(w, r)
 	case route != "/next":
 		sendJSON(w, http.StatusNotFound, []byte(`{"error":"not found"}`))
@@ -60,6 +66,11 @@ func (h *queueHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !h.authorized(r) {
 			log.Printf("WARNING GET /next from %s -> 401 (missing or wrong token)", remoteIP(r))
 			sendJSON(w, http.StatusUnauthorized, []byte(`{"error":"unauthorized"}`))
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			sendJSON(w, http.StatusMethodNotAllowed, []byte(`{"error":"method not allowed"}`))
 			return
 		}
 		h.next(w, r)
@@ -75,7 +86,11 @@ func remoteIP(r *http.Request) string {
 }
 
 func (h *queueHandler) health(w http.ResponseWriter, r *http.Request) {
-	counts := h.store.Counts()
+	counts, err := h.store.healthCounts()
+	if err != nil {
+		sendJSON(w, http.StatusServiceUnavailable, []byte(`{"ok":false,"error":"queue storage unavailable"}`))
+		return
+	}
 	body, _ := json.Marshal(struct {
 		OK bool `json:"ok"`
 		Counts
@@ -123,7 +138,11 @@ func (h *queueHandler) next(w http.ResponseWriter, r *http.Request) {
 			dash(rawID), err, info.Name())
 		return
 	}
-	final := h.store.Complete(path, eventID)
+	final, err := h.store.Complete(path, eventID)
+	if err != nil {
+		log.Printf("WARNING GET /next id=%s: response sent, completion pending: %v", dash(rawID), err)
+		return
+	}
 	replayNote := ""
 	if replay {
 		replayNote = " replay"

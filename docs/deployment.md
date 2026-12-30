@@ -109,3 +109,31 @@ SD card (`/.crosspoint/plugins/`) disables the device side completely.
    (it is deliberately unbound until the A4 is identified).
 3. Point kosync-autopush at the crosspoint-sync server on the mini.
 4. Run the hardware test protocol in the README.
+
+
+### Reliability and performance (second review)
+
+- A reservation is committed atomically before a response begins. Unreadable,
+  malformed or unsupported reservation state stops startup; retain the state
+  and reconcile it instead of deleting it. A completed response first records
+  the exact served filename and content digest; interrupted moves are recovered
+  on the next request. If exact bytes cannot be proved, the request fails
+  retryably without consuming the next queue item. Keep the queue, served files
+  and state together in backups. Do not downgrade while a completion intent
+  is present; older binaries cannot recover it.
+- Enqueue publication cannot overwrite a concurrent producer’s file. The
+  service owns a single data-directory process lock. The bridge owns a
+  separate checkpoint lock, records successful lanes independently, and skips
+  unchanged checkpoint writes. A later source failure will not undo an earlier
+  completed lane. A crash inside a partially completed enqueue batch is still
+  not a transactional multi-file receipt; retain the inputs and reconcile the
+  queue before manual replay. No device delivery is proved by enqueue alone.
+- Normal imports posted after baseline without an EPUB are retained as pending
+  until the format is available, even when a newer book has advanced the
+  watermark. Historical metadata is not re-enqueued. State checkpoints should
+  accompany any rollback. Unreadable Readeck sources (as opposed to an absent
+  optional export directory) fail explicitly.
+- Directory scans cache file metadata for sorting and size checks. Already-seen
+  ordinary Calibre rows are filtered before disk checks. Synthetic benchmarks
+  on Apple M4 with 1,000 queued files and 10,000 old book rows measure those
+  operations in isolation; they are not end-to-end transfer latency claims.

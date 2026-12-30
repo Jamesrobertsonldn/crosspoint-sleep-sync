@@ -38,10 +38,12 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -71,15 +73,25 @@ func loadOrCreateToken(tokenFile string) ([]byte, error) {
 	if data, err := os.ReadFile(tokenFile); err == nil {
 		value := strings.TrimSpace(string(data))
 		if value == "" {
-			return nil, nil
+			return nil, fmt.Errorf("empty token file; fix file or explicitly use --no-token on loopback")
 		}
 		return []byte(value), nil
+	} else if !os.IsNotExist(err) {
+		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(tokenFile), 0o755); err != nil {
 		return nil, err
 	}
 	value := genTokenString()
-	if err := os.WriteFile(tokenFile, []byte(value+"\n"), 0o600); err != nil {
+	fh, err := os.OpenFile(tokenFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = fh.WriteString(value + "\n"); err != nil {
+		fh.Close()
+		return nil, err
+	}
+	if err = fh.Close(); err != nil {
 		return nil, err
 	}
 	log.Printf("INFO generated a new shared token at %s; copy it into the plugin's config.json", tokenFile)
@@ -159,7 +171,19 @@ func cmdServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "refusing to serve files on %s without a token: --no-token is only allowed on loopback\n", *bind)
 		return 2
 	}
-	addr := fmt.Sprintf("%s:%d", *bind, *port)
+	// One server process owns the reservation journal. CLI enqueue/list remain
+	// independent; another server against this same queue cannot race recovery.
+	lock, err := os.OpenFile(filepath.Join(store.Root, ".serve.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sleep-sync-server: lock:", err)
+		return 1
+	}
+	defer lock.Close()
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		fmt.Fprintln(os.Stderr, "sleep-sync-server: data directory already has an active server")
+		return 1
+	}
+	addr := net.JoinHostPort(*bind, fmt.Sprint(*port))
 	auth := "required"
 	if token == nil {
 		auth = "disabled"
@@ -170,6 +194,8 @@ func cmdServe(args []string) int {
 		Addr:              addr,
 		Handler:           &queueHandler{store: store, token: token},
 		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      20 * time.Second,
+		IdleTimeout:       20 * time.Second,
 	}
 	if err := server.ListenAndServe(); err != nil {
 		fmt.Fprintln(os.Stderr, "sleep-sync-server:", err)
@@ -226,7 +252,7 @@ func cmdEnqueue(args []string) int {
 				rc = 2
 			}
 		default: // exists
-			fmt.Printf("skipped   %s: already queued with the same content  <- %s\n", name, src)
+			fmt.Printf("skipped   %s: already stored with the same content  <- %s\n", name, src)
 		}
 	}
 	return rc

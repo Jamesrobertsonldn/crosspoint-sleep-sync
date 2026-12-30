@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -25,8 +27,8 @@ func (b Book) hasEPUBOnDisk() bool {
 	if b.EPUB == "" {
 		return false
 	}
-	_, err := os.Stat(b.EPUB)
-	return err == nil
+	info, err := os.Stat(b.EPUB)
+	return err == nil && info.Mode().IsRegular()
 }
 
 // loadBooks reads metadata.db read-only: a running Calibre is never
@@ -36,14 +38,24 @@ func loadBooks(library string) ([]Book, error) {
 	if _, err := os.Stat(dbPath); err != nil {
 		return nil, fmt.Errorf("no metadata.db under %s", library)
 	}
-	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro")
+	absolute, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	uri := url.URL{Scheme: "file", Path: absolute, RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
-
+	// All three reads see the same SQLite snapshot, even during a Calibre import.
+	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
 	tags := map[int]map[string]bool{}
-	rows, err := db.Query("SELECT books_tags_link.book, tags.name FROM books_tags_link JOIN tags ON tags.id = books_tags_link.tag")
+	rows, err := tx.Query("SELECT books_tags_link.book, tags.name FROM books_tags_link JOIN tags ON tags.id = books_tags_link.tag")
 	if err != nil {
 		return nil, err
 	}
@@ -64,7 +76,7 @@ func loadBooks(library string) ([]Book, error) {
 	}
 
 	formats := map[int]string{}
-	rows, err = db.Query("SELECT book, name FROM data WHERE format = 'EPUB'")
+	rows, err = tx.Query("SELECT book, name FROM data WHERE format = 'EPUB'")
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +93,7 @@ func loadBooks(library string) ([]Book, error) {
 		return nil, err
 	}
 
-	rows, err = db.Query("SELECT id, title, timestamp, path FROM books")
+	rows, err = tx.Query("SELECT id, title, timestamp, path FROM books")
 	if err != nil {
 		return nil, err
 	}
@@ -128,11 +140,11 @@ func selectNews(books []Book, st *State, nowUTC string, primeOnly bool) []string
 	cutoff := utcMinus26h(nowUTC)
 	var picks []string
 	for _, b := range books {
-		if !b.Tags["News"] || b.Timestamp < cutoff || !b.hasEPUBOnDisk() {
+		if !b.Tags["News"] || b.Timestamp < cutoff {
 			continue
 		}
 		key := fmt.Sprintf("%d:%s", b.ID, b.Timestamp)
-		if _, done := st.NewsHanded[key]; done || st.NewsPrimed[key] {
+		if _, done := st.NewsHanded[key]; done || st.NewsPrimed[key] || !b.hasEPUBOnDisk() {
 			continue
 		}
 		if primeOnly {
@@ -152,7 +164,8 @@ func selectNews(books []Book, st *State, nowUTC string, primeOnly bool) []string
 // Prime an empty eligible set as well, so the first future book is not lost.
 func primeBooks(books []Book, st *State) []string {
 	picks := bookPicks(books, st, len(books))
-	st.CalibrePrimed = true
+	// The explicit baseline is not an implicit future backfill of missing formats.
+	st.PendingBooks = nil
 	return picks
 }
 
@@ -160,21 +173,26 @@ func primeBooks(books []Book, st *State) []string {
 // First run primes the mark and hands over nothing unless backfill > 0
 // (the existing library is not a backlog).
 func bookPicks(books []Book, st *State, backfill int) []string {
-	var eligible []Book
-	for _, b := range books {
-		if b.Tags["News"] || !b.hasEPUBOnDisk() {
-			continue
-		}
-		eligible = append(eligible, b)
-	}
-	if len(eligible) == 0 {
-		return nil
-	}
-	newest := eligible[len(eligible)-1].Timestamp
+	// On the initial run, baseline all non-News metadata, not just files that
+	// are already present. The existing library is not a future backlog.
 	if !st.CalibrePrimed {
 		st.CalibrePrimed = true
-		st.LastSeen = newest
-		st.IDsAtLastSeen = idsAt(eligible, newest)
+		var eligible []Book
+		for _, b := range books {
+			if b.Tags["News"] {
+				continue
+			}
+			if b.Timestamp > st.LastSeen {
+				st.LastSeen = b.Timestamp
+				st.IDsAtLastSeen = nil
+			}
+			if b.Timestamp == st.LastSeen {
+				st.IDsAtLastSeen = append(st.IDsAtLastSeen, b.ID)
+			}
+			if backfill > 0 && b.hasEPUBOnDisk() {
+				eligible = append(eligible, b)
+			}
+		}
 		if backfill <= 0 {
 			return nil
 		}
@@ -187,37 +205,49 @@ func bookPicks(books []Book, st *State, backfill int) []string {
 		}
 		return picks
 	}
-	seen := map[int]bool{}
+	seen := make(map[int]bool, len(st.IDsAtLastSeen))
 	for _, id := range st.IDsAtLastSeen {
 		seen[id] = true
 	}
-	var fresh []Book
-	for _, b := range eligible {
-		if b.Timestamp > st.LastSeen || (b.Timestamp == st.LastSeen && !seen[b.ID]) {
-			fresh = append(fresh, b)
+	if st.PendingBooks == nil {
+		st.PendingBooks = map[int]string{}
+	}
+	newMark := st.LastSeen
+	var freshIDs []int
+	var picks []string
+	for _, b := range books {
+		if b.Tags["News"] {
+			continue
 		}
-	}
-	if len(fresh) == 0 {
-		return nil
-	}
-	newMark := fresh[len(fresh)-1].Timestamp
-	ids := idsAt(eligible, newMark)
-	if newMark == st.LastSeen {
-		// Keep IDs that disappeared from disk or the database at this mark;
-		// otherwise their reappearance can replay a previously processed book.
-		for _, id := range ids {
-			if !seen[id] {
-				st.IDsAtLastSeen = append(st.IDsAtLastSeen, id)
+		pending := st.PendingBooks[b.ID] == b.Timestamp && st.PendingBooks[b.ID] != ""
+		fresh := b.Timestamp > st.LastSeen || (b.Timestamp == st.LastSeen && !seen[b.ID])
+		if !pending && !fresh {
+			continue
+		} // skip disk IO for all already-seen historical rows
+		if fresh {
+			if b.Timestamp > newMark {
+				newMark = b.Timestamp
+				freshIDs = nil
+			}
+			if b.Timestamp == newMark {
+				freshIDs = append(freshIDs, b.ID)
 			}
 		}
-		sort.Ints(st.IDsAtLastSeen)
-	} else {
-		st.LastSeen = newMark
-		st.IDsAtLastSeen = ids
-	}
-	var picks []string
-	for _, b := range fresh {
+		if !b.hasEPUBOnDisk() {
+			st.PendingBooks[b.ID] = b.Timestamp
+			continue
+		}
 		picks = append(picks, b.EPUB)
+		delete(st.PendingBooks, b.ID)
+	}
+	if newMark > st.LastSeen {
+		st.LastSeen = newMark
+		st.IDsAtLastSeen = freshIDs
+	} else {
+		st.IDsAtLastSeen = append(st.IDsAtLastSeen, freshIDs...)
+	}
+	if len(freshIDs) > 0 {
+		sort.Ints(st.IDsAtLastSeen)
 	}
 	return picks
 }
