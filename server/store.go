@@ -60,6 +60,8 @@ type reservation struct {
 	// Optional for compatibility with existing reservations. New entries
 	// pin the actual bytes, not just a reusable filename.
 	SHA256 string `json:"sha256,omitempty"`
+	// Durable completion intent: immutable served target for an interrupted move.
+	MoveTo string `json:"move_to,omitempty"`
 }
 
 type state struct {
@@ -86,7 +88,11 @@ func NewStore(dataDir string, maxBytes int64, maxReservations int) (*Store, erro
 			return nil, err
 		}
 	}
-	s.state = s.loadState()
+	var err error
+	s.state, err = s.loadState()
+	if err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -94,44 +100,129 @@ func (s *Store) queueDir() string    { return filepath.Join(s.Root, queueDirName
 func (s *Store) servedDir() string   { return filepath.Join(s.Root, servedDirName) }
 func (s *Store) oversizeDir() string { return filepath.Join(s.Root, oversizeDirName) }
 
-func (s *Store) loadState() state {
+func (s *Store) loadState() (state, error) {
 	empty := state{Version: 1, Reservations: map[string]reservation{}}
 	data, err := os.ReadFile(filepath.Join(s.Root, stateFileName))
+	if os.IsNotExist(err) {
+		return empty, nil
+	}
 	if err != nil {
-		return empty
+		return empty, fmt.Errorf("read reservation state: %w", err)
 	}
-	var raw struct {
-		Reservations map[string]reservation `json:"reservations"`
+	var raw state
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return empty, fmt.Errorf("invalid reservation state: %w", err)
 	}
-	if err := json.Unmarshal(data, &raw); err != nil || raw.Reservations == nil {
-		log.Printf("WARNING %s unreadable; starting with no reservations", stateFileName)
-		return empty
+	if raw.Version != 1 || raw.Reservations == nil {
+		return empty, fmt.Errorf("unsupported or missing reservation state")
 	}
-	clean := map[string]reservation{}
+	validName := func(name string) bool {
+		return name != "" && filepath.Base(name) == name && !strings.HasPrefix(name, ".")
+	}
 	for id, entry := range raw.Reservations {
-		if entry.File != "" && filepath.Base(entry.File) == entry.File {
-			clean[id] = entry
-		} else {
-			log.Printf("WARNING dropping malformed reservation %q", id)
+		if classifyEventID(id) == "" || !validName(entry.File) || (entry.MoveTo != "" && (entry.Served || !validName(entry.MoveTo) || entry.SHA256 == "")) {
+			return empty, fmt.Errorf("invalid reservation entry; preserving state for recovery")
 		}
 	}
-	return state{Version: 1, Reservations: clean}
+	return raw, nil
 }
 
-func (s *Store) saveStateLocked() {
-	data, err := json.MarshalIndent(s.state, "", " ")
+// A reservation must be visible durably before any response starts. A
+// private, uniquely named temporary file avoids clobbering another writer.
+func (s *Store) saveStateLocked() error {
+	data, err := json.Marshal(s.state)
 	if err != nil {
-		log.Printf("WARNING cannot encode state: %v", err)
-		return
+		return err
 	}
-	tmp := filepath.Join(s.Root, stateFileName+".tmp")
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
-		log.Printf("WARNING cannot write state: %v", err)
-		return
+	tmp, err := os.CreateTemp(s.Root, ".reservation-state-*")
+	if err != nil {
+		return err
 	}
-	if err := os.Rename(tmp, filepath.Join(s.Root, stateFileName)); err != nil {
-		log.Printf("WARNING cannot replace state: %v", err)
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(append(data, '\n')); err != nil {
+		tmp.Close()
+		return err
 	}
+	if err = tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(tmp.Name(), filepath.Join(s.Root, stateFileName)); err != nil {
+		return err
+	}
+	// The rename is already visible. Do not report a rollback after that point.
+	if dir, err := os.Open(s.Root); err == nil {
+		if err := dir.Sync(); err != nil {
+			log.Printf("WARNING state directory sync: %v", err)
+		}
+		dir.Close()
+	}
+	return nil
+}
+
+func (s *Store) cloneReservationsLocked() map[string]reservation {
+	out := make(map[string]reservation, len(s.state.Reservations))
+	for id, e := range s.state.Reservations {
+		out[id] = e
+	}
+	return out
+}
+
+// Recover an interrupted completion with the exact target and digest recorded
+// before moving the queue file. Never infer a different target from filenames.
+func (s *Store) finishMoveLocked(id string, entry reservation) (string, error) {
+	source := filepath.Join(s.queueDir(), entry.File)
+	target := filepath.Join(s.servedDir(), entry.MoveTo)
+	if !s.reservationMatches(target, entry) {
+		if _, err := os.Lstat(target); !os.IsNotExist(err) {
+			return source, fmt.Errorf("completion target unavailable or changed")
+		}
+		if !s.reservationMatches(source, entry) {
+			return source, fmt.Errorf("completion source unavailable or changed")
+		}
+		if err := os.Rename(source, target); err != nil {
+			return source, err
+		}
+	}
+	// Persist the directory change before finalizing state. If interrupted,
+	// the intent remains the source of truth.
+	for _, dir := range []string{s.queueDir(), s.servedDir()} {
+		f, err := os.Open(dir)
+		if err != nil {
+			return target, err
+		}
+		err = f.Sync()
+		f.Close()
+		if err != nil {
+			return target, err
+		}
+	}
+	// It is safe to keep the journal on disk if final state persistence fails;
+	// a retry or restart will prove the exact served bytes again.
+	completed := entry
+	completed.File = entry.MoveTo
+	completed.MoveTo = ""
+	completed.Served = true
+	s.state.Reservations[id] = completed
+	if err := s.saveStateLocked(); err != nil {
+		s.state.Reservations[id] = entry
+		return target, err
+	}
+	return target, nil
+}
+
+func (s *Store) recoverMovesLocked() error {
+	for id, entry := range s.state.Reservations {
+		if entry.MoveTo != "" {
+			if _, err := s.finishMoveLocked(id, entry); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // evict bounds state growth: drop the oldest SERVED reservations
@@ -184,65 +275,42 @@ func uniqueName(dir, name string) (string, error) {
 	return "", fmt.Errorf("cannot find a free name for %s in %s", name, dir)
 }
 
-// gateOversizeLocked moves queued files over MaxBytes aside; enqueue
-// already routes oversize files there, this catches files a bridge
-// copied straight into queue/.
-func (s *Store) gateOversizeLocked() {
-	entries, err := os.ReadDir(s.queueDir())
-	if err != nil {
-		return
-	}
-	names := []string{}
-	for _, e := range entries {
-		names = append(names, e.Name())
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		path := filepath.Join(s.queueDir(), name)
-		if !servable(path) {
-			continue
-		}
-		info, err := os.Stat(path)
-		if err != nil || info.Size() <= s.MaxBytes {
-			continue
-		}
-		target, err := uniqueName(s.oversizeDir(), name)
-		if err != nil {
-			continue
-		}
-		if err := os.Rename(path, target); err == nil {
-			log.Printf("WARNING OVERSIZE %s (%d bytes > %d): moved to oversize/, use the Calibre Wireless route",
-				name, info.Size(), s.MaxBytes)
-		}
-	}
-}
-
 type queueFile struct {
 	path string
 	name string
+	info os.FileInfo
 }
 
-func (s *Store) queueFilesLocked() []queueFile {
+// Read each directory entry's metadata once. Sorting with repeated Stat
+// calls was O(n log n) filesystem lookups, and gating scanned twice.
+func (s *Store) queueFilesLocked() ([]queueFile, error) {
 	entries, err := os.ReadDir(s.queueDir())
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	var files []queueFile
+	files := make([]queueFile, 0, len(entries))
 	for _, e := range entries {
-		path := filepath.Join(s.queueDir(), e.Name())
-		if servable(path) {
-			files = append(files, queueFile{path, e.Name()})
+		if strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		info, err := e.Info()
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode().IsRegular() {
+			files = append(files, queueFile{filepath.Join(s.queueDir(), e.Name()), e.Name(), info})
 		}
 	}
 	sort.Slice(files, func(i, j int) bool {
-		ii, _ := os.Stat(files[i].path)
-		jj, _ := os.Stat(files[j].path)
-		if ii != nil && jj != nil && !ii.ModTime().Equal(jj.ModTime()) {
-			return ii.ModTime().Before(jj.ModTime())
+		if !files[i].info.ModTime().Equal(files[j].info.ModTime()) {
+			return files[i].info.ModTime().Before(files[j].info.ModTime())
 		}
 		return files[i].name < files[j].name
 	})
-	return files
+	return files, nil
 }
 
 // Pending: servable, unreserved files, oldest first. Only UNserved
@@ -252,11 +320,11 @@ func (s *Store) queueFilesLocked() []queueFile {
 func (s *Store) Pending() []queueFile {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.pendingLocked()
+	files, _ := s.pendingLocked()
+	return files
 }
 
-func (s *Store) pendingLocked() []queueFile {
-	s.gateOversizeLocked()
+func (s *Store) pendingLocked() ([]queueFile, error) {
 	taken := map[string]bool{}
 	for _, e := range s.state.Reservations {
 		if !e.Served {
@@ -264,12 +332,29 @@ func (s *Store) pendingLocked() []queueFile {
 		}
 	}
 	var out []queueFile
-	for _, f := range s.queueFilesLocked() {
-		if !taken[f.name] {
-			out = append(out, f)
-		}
+	files, err := s.queueFilesLocked()
+	if err != nil {
+		return nil, err
 	}
-	return out
+	for _, f := range files {
+		if taken[f.name] {
+			continue
+		}
+		if f.info.Size() > s.MaxBytes {
+			target, err := uniqueName(s.oversizeDir(), f.name)
+			if err == nil {
+				err = os.Rename(f.path, target)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("move oversize file: %w", err)
+			} else {
+				log.Printf("WARNING OVERSIZE %s (%d bytes > %d): moved to oversize/", f.name, f.info.Size(), s.MaxBytes)
+			}
+			continue
+		}
+		out = append(out, f)
+	}
+	return out, nil
 }
 
 type Counts struct {
@@ -279,7 +364,11 @@ type Counts struct {
 	Reserved int `json:"reserved"`
 }
 
-func (s *Store) Counts() Counts {
+// Counts preserves the original public fields. Health additionally reports
+// whether storage could actually be read.
+func (s *Store) Counts() Counts { c, _ := s.healthCounts(); return c }
+
+func (s *Store) healthCounts() (Counts, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	taken := map[string]bool{}
@@ -288,31 +377,48 @@ func (s *Store) Counts() Counts {
 			taken[e.File] = true
 		}
 	}
+	files, err := s.queueFilesLocked()
+	if err != nil {
+		return Counts{}, err
+	}
 	queued := 0
-	for _, f := range s.queueFilesLocked() {
+	for _, f := range files {
 		if !taken[f.name] {
 			queued++
 		}
 	}
-	count := func(dir string) int {
+	count := func(dir string) (int, error) {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
-			return 0
+			return 0, err
 		}
 		n := 0
 		for _, e := range entries {
-			if servable(filepath.Join(dir, e.Name())) {
+			if strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			info, err := e.Info()
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return 0, err
+			}
+			if info.Mode().IsRegular() {
 				n++
 			}
 		}
-		return n
+		return n, nil
 	}
-	return Counts{
-		Queued:   queued,
-		Served:   count(s.servedDir()),
-		Oversize: count(s.oversizeDir()),
-		Reserved: len(s.state.Reservations),
+	served, err := count(s.servedDir())
+	if err != nil {
+		return Counts{}, err
 	}
+	oversize, err := count(s.oversizeDir())
+	if err != nil {
+		return Counts{}, err
+	}
+	return Counts{Queued: queued, Served: served, Oversize: oversize, Reserved: len(s.state.Reservations)}, nil
 }
 
 // Reserve picks the file for this request and remembers it under
@@ -323,6 +429,10 @@ func (s *Store) Counts() Counts {
 func (s *Store) Reserve(eventID string) (string, bool, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.recoverMovesLocked(); err != nil {
+		log.Printf("WARNING completion recovery: %v", err)
+		return "", true, false
+	}
 	if eventID != "" {
 		if entry, ok := s.state.Reservations[eventID]; ok {
 			// A filename can simultaneously exist in both directories (for
@@ -342,7 +452,11 @@ func (s *Store) Reserve(eventID string) (string, bool, bool) {
 			return "", true, false
 		}
 	}
-	files := s.pendingLocked()
+	files, err := s.pendingLocked()
+	if err != nil {
+		log.Printf("WARNING queue unavailable: %v", err)
+		return "", true, false
+	}
 	if len(files) == 0 {
 		return "", false, false
 	}
@@ -353,9 +467,14 @@ func (s *Store) Reserve(eventID string) (string, bool, bool) {
 			log.Printf("WARNING cannot pin queued file %s: %v", path, err)
 			return "", true, false
 		}
+		previous := s.cloneReservationsLocked()
 		s.state.Reservations[eventID] = reservation{File: files[0].name, Served: false, TS: time.Now().Unix(), SHA256: digest}
 		s.evictLocked()
-		s.saveStateLocked()
+		if err := s.saveStateLocked(); err != nil {
+			s.state.Reservations = previous
+			log.Printf("WARNING cannot persist reservation: %v", err)
+			return "", true, false
+		}
 		log.Printf("INFO reserved %s for id=%s", files[0].name, eventID)
 	} else {
 		log.Printf("INFO reserved %s for an anonymous request", files[0].name)
@@ -408,46 +527,54 @@ func (s *Store) openReserved(path, eventID string) (*os.File, os.FileInfo, error
 
 // Complete marks a finished response: queue/<f> moves to served/ and
 // the reservation is updated to the final name.
-func (s *Store) Complete(path, eventID string) string {
+func (s *Store) Complete(path, eventID string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// A delayed duplicate completion must not move a newer queue file
-	// that has since reused this filename. Completed reservations already
-	// identify their final copy, so there is no further state to mutate.
 	if eventID != "" {
 		entry, ok := s.state.Reservations[eventID]
 		if !ok {
-			return path
+			return path, fmt.Errorf("reservation unavailable")
 		}
 		if entry.Served {
-			return filepath.Join(s.servedDir(), entry.File)
+			return filepath.Join(s.servedDir(), entry.File), nil
+		}
+		if entry.MoveTo != "" {
+			return s.finishMoveLocked(eventID, entry)
 		}
 		if path != filepath.Join(s.queueDir(), entry.File) || !s.reservationMatches(path, entry) {
-			return path
+			return path, fmt.Errorf("reservation bytes changed")
 		}
-	}
-	final := path
-	if filepath.Dir(path) == s.queueDir() {
-		target, err := uniqueName(s.servedDir(), filepath.Base(path))
+		target, err := uniqueName(s.servedDir(), entry.File)
 		if err != nil {
-			log.Printf("WARNING cannot complete %s: %v; preserving reservation", path, err)
-			return path
+			return path, err
 		}
-		if err := os.Rename(path, target); err != nil {
-			log.Printf("WARNING cannot complete %s: %v; preserving reservation", path, err)
-			return path
+		previous := entry
+		if entry.SHA256 == "" {
+			entry.SHA256, err = queueDigest(path)
+			if err != nil {
+				return path, err
+			}
 		}
-		final = target
+		entry.MoveTo = filepath.Base(target)
+		s.state.Reservations[eventID] = entry
+		if err = s.saveStateLocked(); err != nil {
+			s.state.Reservations[eventID] = previous
+			return path, err
+		}
+		return s.finishMoveLocked(eventID, entry)
 	}
-	if eventID != "" {
-		if entry, ok := s.state.Reservations[eventID]; ok {
-			entry.File = filepath.Base(final)
-			entry.Served = true
-			s.state.Reservations[eventID] = entry
-			s.saveStateLocked()
-		}
+	// Anonymous legacy delivery has no durable event key.
+	if filepath.Dir(path) != s.queueDir() {
+		return path, fmt.Errorf("queue path unavailable")
 	}
-	return final
+	target, err := uniqueName(s.servedDir(), filepath.Base(path))
+	if err != nil {
+		return path, err
+	}
+	if err = os.Rename(path, target); err != nil {
+		return path, err
+	}
+	return target, nil
 }
 
 // reservationMatches prevents a known event from being rebound to
@@ -489,8 +616,8 @@ func sameContent(a, b string) bool {
 // "queued" | "oversize" | "exists" — the status strings are an API:
 // the CLI exit code and the bridge depend on them. Files over
 // MaxBytes go straight to oversize/. The copy lands under a
-// dot-prefixed temporary name and is renamed into place, so the
-// server never sees a half-written file. Mtime is the copy time, so
+// dot-prefixed temporary name and is atomically linked into place, so the
+// server never sees a half-written file or overwrites another producer. Mtime is the copy time, so
 // "oldest first" means enqueue order.
 func (s *Store) EnqueueFile(src string) (string, string, int64, error) {
 	s.mu.Lock()
@@ -499,73 +626,77 @@ func (s *Store) EnqueueFile(src string) (string, string, int64, error) {
 	if err != nil {
 		return "", "", 0, err
 	}
+	if !info.Mode().IsRegular() {
+		return "", "", 0, fmt.Errorf("not a regular input file")
+	}
 	size := info.Size()
 	name := filepath.Base(src)
-	existing := filepath.Join(s.queueDir(), name)
-	if st, err := os.Stat(existing); err == nil && st.Size() == size && sameContent(src, existing) {
-		return "exists", name, size, nil
-	}
-	destination := s.queueDir()
-	if size > s.MaxBytes {
-		destination = s.oversizeDir()
-	}
-	target, err := uniqueName(destination, name)
+	// The temporary file and both queue destinations share the same data
+	// filesystem. Copy first, then choose the destination using actual size.
+	tmp, err := os.CreateTemp(s.Root, ".enqueue-*")
 	if err != nil {
 		return "", "", 0, err
 	}
-	tmp := filepath.Join(destination, fmt.Sprintf(".tmp-%d-%s", time.Now().UnixNano(), filepath.Base(target)))
-	if err := copyFile(src, tmp); err != nil {
-		os.Remove(tmp)
-		return "", "", 0, err
-	}
-	st, err := os.Stat(tmp)
-	if err != nil {
-		os.Remove(tmp)
-		return "", "", 0, err
-	}
-	size = st.Size() // the source may have grown during the copy
-	if size > s.MaxBytes && destination == s.queueDir() {
-		aside, err := uniqueName(s.oversizeDir(), filepath.Base(target))
-		if err != nil {
-			os.Remove(tmp)
-			return "", "", 0, err
-		}
-		if err := os.Rename(tmp, aside); err != nil {
-			os.Remove(tmp)
-			return "", "", 0, err
-		}
-		log.Printf("WARNING OVERSIZE %s (%d bytes > %d): kept in oversize/, use the Calibre Wireless route",
-			filepath.Base(aside), size, s.MaxBytes)
-		return "oversize", filepath.Base(aside), size, nil
-	}
-	if err := os.Rename(tmp, target); err != nil {
-		os.Remove(tmp)
-		return "", "", 0, err
-	}
-	status := "queued"
-	if destination == s.oversizeDir() {
-		status = "oversize"
-		log.Printf("WARNING OVERSIZE %s (%d bytes > %d): kept in oversize/, use the Calibre Wireless route",
-			filepath.Base(target), size, s.MaxBytes)
-	}
-	return status, filepath.Base(target), size, nil
-}
-
-func copyFile(src, dst string) error {
+	defer os.Remove(tmp.Name())
 	in, err := os.Open(src)
 	if err != nil {
-		return err
+		tmp.Close()
+		return "", "", 0, err
 	}
-	defer in.Close()
-	out, err := os.Create(dst)
+	size, err = io.Copy(tmp, in)
+	in.Close()
 	if err != nil {
-		return err
+		tmp.Close()
+		return "", "", 0, err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
+	if err = tmp.Sync(); err != nil {
+		tmp.Close()
+		return "", "", 0, err
 	}
-	return out.Close()
+	if err = tmp.Close(); err != nil {
+		return "", "", 0, err
+	}
+	destination := s.queueDir()
+	status := "queued"
+	if size > s.MaxBytes {
+		destination = s.oversizeDir()
+		status = "oversize"
+	}
+	existing := filepath.Join(destination, name)
+	if st, err := os.Stat(existing); err == nil && st.Size() == size && sameContent(tmp.Name(), existing) {
+		return "exists", name, size, nil
+	}
+	// Do not allow simultaneous CLI processes or direct producers to silently
+	// overwrite an already published filename. Link is atomic and refuses an
+	// existing target; the hidden, synced copy is removed only after publication.
+	for attempt := 0; attempt < 64; attempt++ {
+		target, err := uniqueName(destination, name)
+		if err != nil {
+			return "", "", 0, err
+		}
+		err = os.Link(tmp.Name(), target)
+		if os.IsExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", "", 0, err
+		}
+		// Publish metadata durably before returning a successful handover.
+		dir, err := os.Open(destination)
+		if err != nil {
+			return "", "", 0, err
+		}
+		err = dir.Sync()
+		dir.Close()
+		if err != nil {
+			return "", "", 0, err
+		}
+		if status == "oversize" {
+			log.Printf("WARNING OVERSIZE %s (%d bytes > %d): kept in oversize/, use the Calibre Wireless route", filepath.Base(target), size, s.MaxBytes)
+		}
+		return status, filepath.Base(target), size, nil
+	}
+	return "", "", 0, fmt.Errorf("queue filename contention; retry")
 }
 
 // Listing backs the `list` subcommand.
@@ -588,16 +719,14 @@ func (s *Store) Listing() Listing {
 	defer s.mu.Unlock()
 	reservedFor := map[string]string{}
 	for id, e := range s.state.Reservations {
-		reservedFor[e.File] = id
+		if !e.Served {
+			reservedFor[e.File] = id
+		}
 	}
 	var l Listing
-	for _, f := range s.queueFilesLocked() {
-		info, _ := os.Stat(f.path)
-		lf := ListedFile{Path: f.path, Name: f.name, ReservedFor: reservedFor[f.name]}
-		if info != nil {
-			lf.Size = info.Size()
-			lf.ModTime = info.ModTime()
-		}
+	files, _ := s.queueFilesLocked()
+	for _, f := range files {
+		lf := ListedFile{Path: f.path, Name: f.name, ReservedFor: reservedFor[f.name], Size: f.info.Size(), ModTime: f.info.ModTime()}
 		l.Queue = append(l.Queue, lf)
 	}
 	for _, dir := range []string{s.servedDir(), s.oversizeDir()} {

@@ -19,6 +19,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"flag"
 	"fmt"
@@ -26,7 +27,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"strings"
+	"syscall"
 	"time"
 )
 
@@ -66,6 +68,24 @@ func main() {
 	if stateFile == "" {
 		stateFile = filepath.Join(*dataDir, "bridge-state.json")
 	}
+	// A scheduled and a manual run must not race the same checkpoint.
+	// Dry runs stay strictly read-only.
+	if !*dryRun {
+		if err := os.MkdirAll(filepath.Dir(stateFile), 0700); err != nil {
+			fmt.Fprintln(os.Stderr, "sleep-sync-bridge: state directory:", err)
+			os.Exit(1)
+		}
+		lock, err := os.OpenFile(stateFile+".lock", os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "sleep-sync-bridge: lock:", err)
+			os.Exit(1)
+		}
+		defer lock.Close()
+		if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			fmt.Fprintln(os.Stderr, "sleep-sync-bridge: another run holds the checkpoint")
+			os.Exit(1)
+		}
+	}
 	st, err := loadState(stateFile)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sleep-sync-bridge: state:", err)
@@ -81,11 +101,20 @@ func main() {
 		}
 	}
 
+	checkpoint := func() {
+		if !*dryRun {
+			if err := st.save(stateFile); err != nil {
+				fmt.Fprintln(os.Stderr, "sleep-sync-bridge: saving state:", err)
+				os.Exit(1)
+			}
+		}
+	}
 	run := func(name string, picks []string) {
 		if *primeOnly {
 			if *dryRun {
 				fmt.Printf("%s: %d would be marked as baseline (no enqueue)\n", name, len(picks))
 			} else {
+				checkpoint()
 				fmt.Printf("%s: %d marked as baseline (no enqueue)\n", name, len(picks))
 			}
 			return
@@ -98,6 +127,7 @@ func main() {
 		if *dryRun {
 			fmt.Printf("%s: %d would be handed to the queue\n", name, n)
 		} else {
+			checkpoint()
 			fmt.Printf("%s: %d handed to the queue\n", name, n)
 		}
 	}
@@ -126,37 +156,42 @@ func main() {
 		run("readeck", picks)
 	}
 
-	if !*dryRun {
-		if err := st.save(stateFile); err != nil {
-			fmt.Fprintln(os.Stderr, "sleep-sync-bridge: saving state:", err)
-			os.Exit(1)
-		}
-	}
+	checkpoint()
 }
 
 // readeckPicks: EPUBs in the folder whose name+content are new.
 func readeckPicks(dir string, st *State) ([]string, error) {
-	entries, err := filepath.Glob(filepath.Join(dir, "*.epub"))
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	if entries == nil {
-		if _, err := os.Stat(dir); os.IsNotExist(err) {
-			return nil, nil // folder not created yet: a quiet no-op
-		}
+	if st.ReadeckSeen == nil {
+		st.ReadeckSeen = map[string]string{}
 	}
-	sort.Strings(entries)
 	var picks []string
-	for _, path := range entries {
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".epub") || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
 		digest, err := fileDigest(path)
 		if err != nil {
 			return nil, err
 		}
-		name := filepath.Base(path)
-		if st.ReadeckSeen[name] == digest {
+		if st.ReadeckSeen[entry.Name()] == digest {
 			continue
 		}
-		st.ReadeckSeen[name] = digest
+		st.ReadeckSeen[entry.Name()] = digest
 		picks = append(picks, path)
 	}
 	return picks, nil
@@ -189,7 +224,9 @@ func handOver(files []string, dataDir, serverCLI string, dryRun bool) (int, erro
 	}
 	args := []string{"enqueue", "--data-dir", dataDir}
 	args = append(args, files...)
-	cmd := exec.Command(serverCLI, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, serverCLI, args...)
 	out, err := cmd.CombinedOutput()
 	fmt.Print(string(out))
 	if err != nil {

@@ -159,3 +159,27 @@ func TestMissingReservedFileDoesNotConsumeNewSameNameEntry(t *testing.T) {
 		t.Fatalf("old replay after new completion -> %d", code)
 	}
 }
+
+func TestHealthReportsUnavailableStorage(t *testing.T) {
+	f := newFixture(t)
+	s := f.store(t, defaultMaxBytes)
+	if err := os.Remove(s.queueDir()); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	(&queueHandler{store: s, token: testToken}).ServeHTTP(rec, httptest.NewRequest("GET", "/health", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("health availability: %d", rec.Code)
+	}
+}
+
+func TestReadOnlyHealthAndDeliveryCacheContract(t *testing.T) {
+	f := newFixture(t)
+	s := f.store(t, defaultMaxBytes)
+	f.enqueue(t, s, "first.epub", "first", 0)
+	rec := httptest.NewRecorder()
+	(&queueHandler{store: s, token: testToken}).ServeHTTP(rec, httptest.NewRequest("GET", "/health", nil))
+	if rec.Code != 200 || rec.Header().Get("Cache-Control") != "no-store" || s.Counts().Queued != 1 {
+		t.Fatal("health must not consume or cache queue state")
+	}
+}

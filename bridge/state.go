@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ type State struct {
 	IDsAtLastSeen []int             `json:"ids_at_last_seen"`
 	ReadeckSeen   map[string]string `json:"readeck_seen"` // file name -> sha256
 	CalibrePrimed bool              `json:"calibre_primed"`
+	PendingBooks  map[int]string    `json:"pending_books,omitempty"` // post-baseline books awaiting EPUB
 }
 
 func loadState(path string) (*State, error) {
@@ -49,6 +51,13 @@ func (s *State) save(path string) error {
 	if err != nil {
 		return err
 	}
+	// Avoid rewriting an unchanged state on every hourly idle tick. Preserve
+	// mode migration for older installations.
+	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, data) {
+		if info, err := os.Stat(path); err == nil && info.Mode().Perm() == 0600 {
+			return nil
+		}
+	}
 	// CreateTemp creates a private (0600) file with an exclusive name.
 	// An atomic rename preserves the previous state if the write fails.
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".bridge-state-*")
@@ -57,6 +66,10 @@ func (s *State) save(path string) error {
 	}
 	defer os.Remove(tmp.Name())
 	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		tmp.Close()
 		return err
 	}
