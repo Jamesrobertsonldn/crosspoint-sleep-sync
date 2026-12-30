@@ -220,7 +220,11 @@ func cmdEnqueue(args []string) int {
 		case "oversize":
 			fmt.Printf("OVERSIZE  %s  (%d bytes > %d)  kept in oversize/, send it with Calibre Wireless  <- %s\n",
 				name, size, store.MaxBytes, src)
-			rc = 2
+			// A real enqueue failure must take precedence over a successful
+			// hand-over to oversize/, irrespective of argument order.
+			if rc == 0 {
+				rc = 2
+			}
 		default: // exists
 			fmt.Printf("skipped   %s: already queued with the same content  <- %s\n", name, src)
 		}

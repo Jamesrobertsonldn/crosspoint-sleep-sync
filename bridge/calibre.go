@@ -116,6 +116,15 @@ func loadBooks(library string) ([]Book, error) {
 // knife-edge (Calibre timestamps are UTC strings; lexicographic compare
 // is chronological for this format).
 func newsPicks(books []Book, st *State, nowUTC string) []string {
+	return selectNews(books, st, nowUTC, false)
+}
+
+// primeNews records existing eligible issues separately from actual handovers.
+func primeNews(books []Book, st *State, nowUTC string) []string {
+	return selectNews(books, st, nowUTC, true)
+}
+
+func selectNews(books []Book, st *State, nowUTC string, primeOnly bool) []string {
 	cutoff := utcMinus26h(nowUTC)
 	var picks []string
 	for _, b := range books {
@@ -123,12 +132,27 @@ func newsPicks(books []Book, st *State, nowUTC string) []string {
 			continue
 		}
 		key := fmt.Sprintf("%d:%s", b.ID, b.Timestamp)
-		if _, done := st.NewsHanded[key]; done {
+		if _, done := st.NewsHanded[key]; done || st.NewsPrimed[key] {
 			continue
 		}
-		st.NewsHanded[key] = filepath.Base(b.EPUB)
+		if primeOnly {
+			if st.NewsPrimed == nil {
+				st.NewsPrimed = map[string]bool{}
+			}
+			st.NewsPrimed[key] = true
+		} else {
+			st.NewsHanded[key] = filepath.Base(b.EPUB)
+		}
 		picks = append(picks, b.EPUB)
 	}
+	return picks
+}
+
+// primeBooks uses the normal high-water logic without handing over its picks.
+// Prime an empty eligible set as well, so the first future book is not lost.
+func primeBooks(books []Book, st *State) []string {
+	picks := bookPicks(books, st, len(books))
+	st.CalibrePrimed = true
 	return picks
 }
 
@@ -176,8 +200,21 @@ func bookPicks(books []Book, st *State, backfill int) []string {
 	if len(fresh) == 0 {
 		return nil
 	}
-	st.LastSeen = fresh[len(fresh)-1].Timestamp
-	st.IDsAtLastSeen = idsAt(eligible, st.LastSeen)
+	newMark := fresh[len(fresh)-1].Timestamp
+	ids := idsAt(eligible, newMark)
+	if newMark == st.LastSeen {
+		// Keep IDs that disappeared from disk or the database at this mark;
+		// otherwise their reappearance can replay a previously processed book.
+		for _, id := range ids {
+			if !seen[id] {
+				st.IDsAtLastSeen = append(st.IDsAtLastSeen, id)
+			}
+		}
+		sort.Ints(st.IDsAtLastSeen)
+	} else {
+		st.LastSeen = newMark
+		st.IDsAtLastSeen = ids
+	}
 	var picks []string
 	for _, b := range fresh {
 		picks = append(picks, b.EPUB)

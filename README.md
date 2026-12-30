@@ -31,7 +31,7 @@ with a mechanism the firmware already has — the plugin **event system**:
 |---|---|
 | `plugin/` | The reader-side plugin package: `device.json` (the whole plugin), `manifest.json`, a config example, and its own README with install steps. |
 | `server/` | The queue server and enqueue CLI, written in Go (stdlib only, no dependencies): one static binary, ~8 MB resident. |
-| `bridge/` | The single enqueue bridge, written in Go: one static binary running three passes (news, new Calibre books, Readeck exports), with `--dry-run`. |
+| `bridge/` | The single enqueue bridge, written in Go: one static binary running three passes (news, new Calibre books, Readeck exports), with `--dry-run` and `--prime-only` (baseline without enqueuing). |
 | `deploy/mac-mini/` | Installer + launchd agent for running the server on a Mac mini. |
 | `docs/research.md` | How the event system actually works, verified against the firmware source and two shipping plugins. |
 | `docs/deployment.md` | The Mac mini + Calibre runbook. |
@@ -53,8 +53,8 @@ built around that:
   sleep-drain budget every night. The 204 leaves a zero-length file
   the Library walk skips.
 - A shared **token** (generated at install, never committed) guards
-  the server; it is meant for a home LAN / private tailnet, never the
-  public internet.
+  the server; use only a verified private HTTPS connection, never plaintext LAN
+  or the public internet.
 
 ## Hard limits (by design of the firmware, not of this code)
 
@@ -72,7 +72,7 @@ built around that:
 
 Server and bridge are both Go: `cd server && go build` and
 `cd bridge && go build` (or take release binaries), install the
-server with `deploy/mac-mini/install.sh` on the Mac, then schedule
+server with `deploy/mac-mini/install.sh` on the Mac, then dry-run and prime the enabled lanes before scheduling
 the bridge — see `docs/deployment.md`. Nothing at runtime needs an
 interpreter.
 

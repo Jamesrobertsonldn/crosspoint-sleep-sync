@@ -2,9 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Sleep Sync queue server, run as a user agent on the Mac mini.
      install.sh substitutes __SERVER__ (the Go binary) and __DATA_DIR__.
-     Binding is 0.0.0.0 so the reader can reach it on the home LAN and
-     over the tailnet; the shared token is the access control, and the
-     mini must never port-forward it. See docs/deployment.md. -->
+     Bind loopback only. Reach the reader via a separately verified
+     private HTTPS route; the shared token is required and must not cross
+     unencrypted LAN connections. See docs/deployment.md. -->
 <plist version="1.0">
 <dict>
 	<key>Label</key>
@@ -16,7 +16,7 @@
 		<string>--data-dir</string>
 		<string>__DATA_DIR__</string>
 		<string>--bind</string>
-		<string>0.0.0.0</string>
+		<string>127.0.0.1</string>
 		<string>--port</string>
 		<string>8788</string>
 	</array>
@@ -24,6 +24,8 @@
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
+	<key>Umask</key>
+	<integer>63</integer>
 	<key>StandardOutPath</key>
 	<string>__DATA_DIR__/server.log</string>
 	<key>StandardErrorPath</key>

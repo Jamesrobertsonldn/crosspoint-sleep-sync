@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -265,5 +266,169 @@ func TestStateSurvivesAStoreRestart(t *testing.T) {
 	}
 	if got := again.Pending(); len(got) != 0 {
 		t.Fatalf("pending after restart = %v", got)
+	}
+}
+
+func TestSameNameUnfinishedReplayAfterRestartUsesNewBytes(t *testing.T) {
+	f := newFixture(t)
+	s := f.store(t, defaultMaxBytes)
+	f.enqueue(t, s, "news.epub", "day1", 0)
+	first, _, ok := s.Reserve("evt-first")
+	if !ok {
+		t.Fatal("first reserve failed")
+	}
+	s.Complete(first, "evt-first")
+
+	f.enqueue(t, s, "news.epub", "day2", 0)
+	second, _, ok := s.Reserve("evt-second")
+	if !ok {
+		t.Fatal("second reserve failed")
+	}
+	// The second response never completed; reconstruct the store from disk.
+	s = f.store(t, defaultMaxBytes)
+	secondRetry, replay, ok := s.Reserve("evt-second")
+	if !ok || !replay || secondRetry != second {
+		t.Fatalf("unfinished replay = %s, want %s, replay=%v ok=%v", secondRetry, second, replay, ok)
+	}
+	body, err := os.ReadFile(secondRetry)
+	if err != nil || string(body) != string(epub("day2", 0)) {
+		t.Fatalf("unfinished replay body = %q, err=%v", body, err)
+	}
+	s.Complete(secondRetry, "evt-second")
+
+	s = f.store(t, defaultMaxBytes)
+	for id, marker := range map[string]string{"evt-first": "day1", "evt-second": "day2"} {
+		path, replay, ok := s.Reserve(id)
+		if !ok || !replay {
+			t.Fatalf("completed replay %s: replay=%v ok=%v", id, replay, ok)
+		}
+		body, err := os.ReadFile(path)
+		if err != nil || string(body) != string(epub(marker, 0)) {
+			t.Fatalf("completed replay %s body = %q, err=%v", id, body, err)
+		}
+	}
+}
+
+func TestDuplicateCompletionDoesNotMoveNewSameNameFile(t *testing.T) {
+	f := newFixture(t)
+	s := f.store(t, defaultMaxBytes)
+	f.enqueue(t, s, "news.epub", "day1", 0)
+	first, _, ok := s.Reserve("evt-first")
+	if !ok {
+		t.Fatal("first reserve failed")
+	}
+	s.Complete(first, "evt-first")
+	f.enqueue(t, s, "news.epub", "day2", 0)
+	// A second handler that finished the old response arrives late.
+	s.Complete(first, "evt-first")
+	next, _, ok := s.Reserve("evt-second")
+	if !ok {
+		t.Fatal("late old completion consumed the new queue entry")
+	}
+	body, err := os.ReadFile(next)
+	if err != nil || string(body) != string(epub("day2", 0)) {
+		t.Fatalf("next body = %q, err=%v", body, err)
+	}
+}
+
+func TestEnqueueExitCodePrioritizesAnyFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files []string
+		want  int
+	}{
+		{"missing before oversize", []string{"missing", "big", "small"}, 1},
+		{"missing after oversize", []string{"big", "missing", "small"}, 1},
+		{"oversize only", []string{"big", "small"}, 2},
+		{"no failure", []string{"small"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			paths := map[string]string{
+				"missing": filepath.Join(f.src, "missing.epub"),
+				"big":     f.writeSource(t, "big.epub", "oversize", 1001),
+				"small":   f.writeSource(t, "small.epub", "small", 20),
+			}
+			args := []string{"--data-dir", f.dir, "--max-bytes", "1000"}
+			for _, name := range tc.files {
+				args = append(args, paths[name])
+			}
+			if got := cmdEnqueue(args); got != tc.want {
+				t.Fatalf("enqueue exit code %d, want %d", got, tc.want)
+			}
+			s := f.store(t, 1000)
+			if got := s.Counts().Queued; got != 1 {
+				t.Fatalf("valid small file must still be queued: count=%d", got)
+			}
+		})
+	}
+}
+
+func TestReservedReplayNeverExceedsSizeGate(t *testing.T) {
+	f := newFixture(t)
+	s := f.store(t, 1000)
+	f.enqueue(t, s, "growing.epub", "small", 20)
+	path, _, ok := s.Reserve("evt-first")
+	if !ok {
+		t.Fatal("first reserve failed")
+	}
+	if err := os.WriteFile(path, epub("larger", 1001), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s = f.store(t, 1000)
+	if _, replay, ok := s.Reserve("evt-first"); !replay || ok {
+		t.Fatalf("oversize replay must be unavailable: replay=%v ok=%v", replay, ok)
+	}
+}
+
+func TestOpenReservedRejectsStalePathAfterDuplicateCompletion(t *testing.T) {
+	f := newFixture(t)
+	s := f.store(t, defaultMaxBytes)
+	f.enqueue(t, s, "news.epub", "day1", 0)
+	stale, _, ok := s.Reserve("evt-first")
+	if !ok {
+		t.Fatal("first reserve failed")
+	}
+	s.Complete(stale, "evt-first")
+	f.enqueue(t, s, "news.epub", "day2", 0)
+	if fh, _, err := s.openReserved(stale, "evt-first"); err == nil {
+		fh.Close()
+		t.Fatal("stale path reopened after completed reservation")
+	}
+	path, replay, ok := s.Reserve("evt-first")
+	if !ok || !replay {
+		t.Fatal("completed replay not found")
+	}
+	fh, _, err := s.openReserved(path, "evt-first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fh.Close()
+	body, err := io.ReadAll(fh)
+	if err != nil || string(body) != string(epub("day1", 0)) {
+		t.Fatalf("reopened reserved bytes = %q, err=%v", body, err)
+	}
+}
+
+func TestInterruptedMoveFailsClosedRatherThanReplayingReplacement(t *testing.T) {
+	f := newFixture(t)
+	s := f.store(t, defaultMaxBytes)
+	f.enqueue(t, s, "news.epub", "day1", 0)
+	path, _, ok := s.Reserve("evt-first")
+	if !ok {
+		t.Fatal("first reserve failed")
+	}
+	// Model a process crash after the rename, before Served and File
+	// are persisted. The stale record must not consume replacement bytes.
+	if err := os.Rename(path, filepath.Join(s.servedDir(), "news.epub")); err != nil {
+		t.Fatal(err)
+	}
+	s = f.store(t, defaultMaxBytes)
+	f.enqueue(t, s, "news.epub", "day2", 0)
+	if _, replay, ok := s.Reserve("evt-first"); !replay || ok {
+		t.Fatalf("interrupted move replay must fail closed: replay=%v ok=%v", replay, ok)
+	}
+	if _, found := s.state.Reservations["evt-first"]; !found {
+		t.Fatal("interrupted reservation was discarded")
 	}
 }

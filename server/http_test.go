@@ -126,3 +126,36 @@ func TestServeAndReplayOverHTTP(t *testing.T) {
 		t.Fatalf("state.json missing: %v", err)
 	}
 }
+
+func TestMissingReservedFileDoesNotConsumeNewSameNameEntry(t *testing.T) {
+	f := newFixture(t)
+	s := f.store(t, defaultMaxBytes)
+	handler := &queueHandler{store: s, token: testToken}
+	get := func(id string) (int, []byte) {
+		req := httptest.NewRequest("GET", "/next?id="+id, nil)
+		req.Header.Set("X-Sync-Token", string(testToken))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.Bytes()
+	}
+	f.enqueue(t, s, "news.epub", "day1", 0)
+	if code, _ := get("evt-first"); code != 200 {
+		t.Fatalf("first -> %d", code)
+	}
+	if err := os.Remove(filepath.Join(s.servedDir(), "news.epub")); err != nil {
+		t.Fatal(err)
+	}
+	f.enqueue(t, s, "news.epub", "day2", 0)
+	if code, _ := get("evt-first"); code != http.StatusServiceUnavailable {
+		t.Fatalf("missing replay -> %d, must fail without consuming the next book", code)
+	}
+	code, body := get("evt-second")
+	if code != 200 || string(body) != string(epub("day2", 0)) {
+		t.Fatalf("second -> %d %q", code, body)
+	}
+	// The new response may have reused the old served filename. The
+	// original event still must not be mapped to the new bytes.
+	if code, _ := get("evt-first"); code != http.StatusServiceUnavailable {
+		t.Fatalf("old replay after new completion -> %d", code)
+	}
+}
